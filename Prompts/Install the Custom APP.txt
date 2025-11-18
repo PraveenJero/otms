@@ -1,0 +1,4 @@
+cd C:\Users\Praveen Christuraj\Desktop\TankApp
+
+pyinstaller --onefile --windowed tank_farm_app.py
+

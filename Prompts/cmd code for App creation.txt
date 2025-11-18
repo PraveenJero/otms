@@ -1,0 +1,3 @@
+cd "C:\Users\Praveen Christuraj\Desktop\AppSQL"
+
+pyinstaller --onefile --noconsole --icon=assets/logo.ico tank_app_step3.py

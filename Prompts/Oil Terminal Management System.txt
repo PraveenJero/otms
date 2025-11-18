@@ -1,0 +1,32 @@
+Oil Terminal Management System
+•	Site name - Asemoku Jetty
+•	Tanks - 5 nos. (Tank ID = OST-A, OST-B, OST-C, OST-D & OST-E)
+•	Each tank has separate calibration charts.
+•	Windows needed – Home, Input, View Tickets, Import Data, Daily Transactions, Material Balance
+In future, we need add more tanks and its calibration data in the software itself using add tank and its calibration button so that it will be add to all the reports, daily transactions and all. Make provision of that.
+Home Window
+•	Users & Admin Login provision needed.
+•	Buttons for all the window navigation along with Exit button
+•	All will be available only after login.
+Inputs Window
+1.	Tank ID selection (by dropdown)
+2.	Operation – (by dropdown - Receipt, Dispatch, ITT -Receipt, ITT – Dispatch, Settling, Draining)
+3.	Date & Time (through calendar selection (dd/mm/yyyy) and time by manual entry (hh:mm))
+4.	Dip (cm)
+5.	Water Level (cm)
+6.	Tank temperature (︒C & ︒F)
+7.	API/Density
+•	Unique Ticket ID creation based on the operation (TIC/RECE/DD-MM-YYYY/000001) 
+Breakdown TIC – Constant, RECE – First 4 letters of operation, DD-MM-YYYY – Ticket date, 000001-numbers refer to the serials and it should be renewed after entering the new year.
+•	Buttons - Save Ticket, Clear Entry, Back to Home, View Tickets
+•	Once entered dep and water level, show the quantity automatically by the side of the dip and water level 
+Import Data Window
+1.	Calibration data import (each tank)
+2.	Table 11 import
+3.	Add new tank
+View Tickets Window
+1.	Create a table with live filters for Date, Ticket ID, Operation and the Tank ID.
+2.	Table Contents – Ticket ID, Date, Time, Tank ID, Operation, Ticket raised by which user (User details), Remarks (if edited, show remarks as “Edited on DD/MM/YYYY HH:MM by User Name”), Action (contains open, edit & delete)
+
+I need to build a software. Lets use python and Microsoft SQL Express cloud based. It should not depend on any laptop server or anything.
+Rest all the requirements will be given later. This SQL database will be accessed by Power BI for Visualization.

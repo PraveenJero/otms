@@ -1,4 +1,4 @@
-# oil_app_ui.py
+﻿# oil_app_ui.py
 import streamlit as st
 import pandas as pd
 from datetime import datetime, date, time, timedelta
@@ -60,7 +60,7 @@ import reportlab
 init_db()
 
 # --- Convoy Status constants ---
-CONVOY_STATUS_ALLOWED_LOCATIONS = {"agge", "lagos ho", "lagos (ho)"}
+CONVOY_STATUS_ALLOWED_LOCATIONS = {"agge", "utapate", "lagos ho", "lagos (ho)"}
 CONVOY_STATUS_YADE_STATUS_OPTIONS = [
     "AT JETTY",
     "AT AGGE",
@@ -84,6 +84,12 @@ CONVOY_STATUS_VESSEL_NAMES = [
     "MT TULJA TANVI",
     "MT TULJA KALYANI",
 ]
+CONVOY_STATUS_SPECIAL_VESSEL_LOCATIONS = {
+    "MT TULJA TANVI": ("agge",),
+    "MT TULJA KALYANI": ("utapate", "oml-13"),
+}
+CONVOY_STATUS_SPECIAL_VESSEL_ORDER = ["MT TULJA TANVI", "MT TULJA KALYANI"]
+CONVOY_STATUS_SPECIAL_VESSELS = set(CONVOY_STATUS_SPECIAL_VESSEL_LOCATIONS.keys())
 CONVOY_STATUS_VESSEL_STATUS_OPTIONS = [
     "ANCHOR POSITION",
     "O/A EMPTY",
@@ -99,6 +105,16 @@ CONVOY_STATUS_VESSEL_STATUS_OPTIONS = [
     "DISCHARGING",
     "BUNKERING",
 ]
+FSO_MATERIAL_BALANCE_STATE_KEYS = [
+    "fso_mb_df",
+    "fso_mb_table",
+    "fso_material_balance_df",
+    "fso_mb_daily",
+    "fso_mb_cache",
+    "fso_mb_summary_df",
+    "fso_mb_pivot",
+    "fso_mb_records",
+]
 
 # --- detect / load reportlab at runtime (avoids "install reportlab" loop) ---
 import importlib
@@ -110,6 +126,29 @@ def _st_safe_rerun():
     except Exception:
         import streamlit as _stmod
         _stmod.experimental_rerun()
+
+def _open_pdf_blob(pdf_bytes: bytes, filename: str = "OTMS.pdf") -> None:
+    """Open a PDF blob in a new browser tab via base64 injection."""
+    b64 = base64.b64encode(pdf_bytes).decode("ascii")
+    components.html(
+        f"""
+        <script>
+        (function(){{
+            const b64="{b64}";
+            const bytes=atob(b64);
+            const len=bytes.length;
+            const out=new Uint8Array(len);
+            for(let i=0;i<len;i++){{out[i]=bytes.charCodeAt(i);}}
+            const blob=new Blob([out],{{type:"application/pdf"}});
+            const url=URL.createObjectURL(blob);
+            const win=window.open(url,"_blank");
+            if(!win){{alert("Please allow pop-ups for OTMS to display the PDF.");}}
+            setTimeout(()=>URL.revokeObjectURL(url),120000);
+        }})();
+        </script>
+        """,
+        height=0,
+    )
 
 def _current_user_audit_context():
     """Return (username, user_id, location_id) from session safely."""
@@ -156,6 +195,209 @@ def _supervisor_dropdown(label: str, key: str, location_id: Optional[int]) -> tu
     }
     display = st.selectbox(label, list(options.keys()), key=key)
     return options.get(display), display
+
+
+def _convoy_canonical_fso_code(value: Optional[str]) -> str:
+    """Normalize FSO location codes (AGGE / OML-13)."""
+    if not value:
+        return ""
+    text = str(value).strip().upper()
+    simplified = text.replace(" ", "").replace("-", "")
+    aliases = {
+        "UTAPATE": "OML-13",
+        "OML13": "OML-13",
+        "OML 13": "OML-13",
+        "OML-13": "OML-13",
+        "AGGE": "AGGE",
+    }
+    if text in aliases:
+        return aliases[text]
+    return aliases.get(simplified, text)
+
+
+def _convoy_fetch_mb_closing_value(
+    selected_date: date, location_code: Optional[str]
+) -> Tuple[Optional[str], Optional[float]]:
+    """Fetch closing stock display/value from cached Material Balance artifacts."""
+    canon_code = _convoy_canonical_fso_code(location_code)
+    if not canon_code:
+        return None, None
+    target_norm = canon_code.replace("-", "").replace(" ", "")
+
+    for state_key in FSO_MATERIAL_BALANCE_STATE_KEYS:
+        if state_key not in st.session_state:
+            continue
+        raw_obj = st.session_state.get(state_key)
+        try:
+            df = raw_obj.copy() if isinstance(raw_obj, pd.DataFrame) else pd.DataFrame(raw_obj)
+        except Exception:
+            continue
+        if df is None or df.empty:
+            continue
+
+        date_col = next(
+            (c for c in df.columns if str(c).strip().lower() in {"date", "mb date", "as of", "asof"}),
+            None,
+        )
+        if not date_col:
+            continue
+
+        dfx = df.copy()
+        dfx[date_col] = pd.to_datetime(dfx[date_col], errors="coerce").dt.date
+        dfx = dfx[dfx[date_col] == selected_date]
+        if dfx.empty:
+            continue
+
+        loc_col = next(
+            (c for c in dfx.columns if str(c).strip().lower() in {"location", "loc", "site", "code"}),
+            None,
+        )
+        if loc_col:
+            dfx["_convoy_loc_norm"] = (
+                dfx[loc_col]
+                .astype(str)
+                .str.upper()
+                .str.replace(" ", "", regex=False)
+                .str.replace("-", "", regex=False)
+            )
+            dfx = dfx[dfx["_convoy_loc_norm"] == target_norm]
+            if dfx.empty:
+                continue
+
+        close_candidates = [
+            "closing stock (bbls)",
+            "closing stock",
+            "closing_stock",
+            "closing_stock_bbl",
+        ]
+        close_col = None
+        columns_lower = {str(col).strip().lower(): col for col in dfx.columns}
+        for cand in close_candidates:
+            if cand in columns_lower:
+                close_col = columns_lower[cand]
+                break
+        if not close_col:
+            continue
+
+        display_value = None
+        numeric_value = None
+        for raw_val in dfx[close_col]:
+            if raw_val is None:
+                continue
+            raw_str = str(raw_val).strip()
+            if not raw_str:
+                continue
+            numeric_series = pd.to_numeric(pd.Series([raw_val]), errors="coerce").dropna()
+            if numeric_series.empty:
+                continue
+            display_value = raw_str
+            numeric_value = float(numeric_series.iloc[-1])
+        if display_value is not None or numeric_value is not None:
+            return display_value, numeric_value
+
+    return None, None
+
+
+def _convoy_fallback_closing_from_ops(
+    selected_date: date, location_id: Optional[int], vessel_name: Optional[str]
+) -> Optional[float]:
+    """Fallback closing stock lookup from FSOOperation entries."""
+    if not location_id or not vessel_name:
+        return None
+    from models import FSOOperation  # local import to avoid circular deps
+
+    ext_from = selected_date - timedelta(days=1)
+    ext_to = selected_date + timedelta(days=1)
+    with get_session() as s:
+        rows = (
+            s.query(FSOOperation)
+            .filter(
+                FSOOperation.location_id == location_id,
+                FSOOperation.fso_vessel == vessel_name,
+                FSOOperation.date >= ext_from,
+                FSOOperation.date <= ext_to,
+            )
+            .order_by(FSOOperation.date, FSOOperation.time)
+            .all()
+        )
+    if not rows:
+        return None
+
+    win_start = datetime.combine(selected_date, dt_time(6, 1))
+    win_end = datetime.combine(selected_date + timedelta(days=1), dt_time(6, 0))
+
+    def _safe_time(val):
+        if isinstance(val, dt_time):
+            return val
+        try:
+            return datetime.strptime(str(val), "%H:%M").time()
+        except Exception:
+            return dt_time(0, 0)
+
+    period_rows = []
+    for row in rows:
+        try:
+            ts = datetime.combine(row.date, _safe_time(row.time))
+        except Exception:
+            continue
+        if win_start <= ts <= win_end:
+            period_rows.append(row)
+    if not period_rows:
+        return None
+    period_rows.sort(key=lambda r: datetime.combine(r.date, _safe_time(r.time)))
+    last_entry = period_rows[-1]
+    try:
+        return float(last_entry.closing_stock or 0.0)
+    except Exception:
+        return None
+
+
+def _normalize_date_value(val: Any) -> Optional[date]:
+    """Convert supported date/datetime values to date objects."""
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    return None
+
+
+def _derive_filter_bounds(date_values: List[Any], fallback_days: int = 14) -> tuple[date, date]:
+    """
+    Return (min_date, max_date) bounds for live filters.
+    When there are no valid dates fall back to a recent rolling window ending today.
+    """
+    today_local = date.today()
+    normalized = [
+        d for d in (_normalize_date_value(v) for v in date_values) if d is not None
+    ]
+    if normalized:
+        min_date = min(normalized)
+        max_date = min(max(normalized), today_local)
+        if min_date > max_date:
+            min_date = max_date
+    else:
+        max_date = today_local
+        min_date = today_local - timedelta(days=fallback_days)
+    return min_date, max_date
+
+
+def _ensure_date_key_in_bounds(
+    key: str,
+    min_value: date,
+    max_value: date,
+    default_value: Optional[date] = None,
+) -> date:
+    """Clamp st.session_state[key] within [min_value, max_value] and return it."""
+    if default_value is None:
+        default_value = min_value
+    current = st.session_state.get(key, default_value)
+    normalized = _normalize_date_value(current) or default_value
+    if normalized < min_value:
+        normalized = min_value
+    if normalized > max_value:
+        normalized = max_value
+    st.session_state[key] = normalized
+    return normalized
 
 
 EDIT_LOCK_HOURS = 24
@@ -683,28 +925,6 @@ def render_ofs_production_page(active_location_id: int, loc: Any, user: Dict[str
                 except Exception as ex:
                     st.error(f"Failed to save record: {ex}")
 
-    # ---- Filters ----
-    st.markdown("##### Live Filters")
-    filter_cols = st.columns([0.3, 0.3, 0.4])
-    with filter_cols[0]:
-        filt_from = st.date_input(
-            "From date",
-            value=today - timedelta(days=14),
-            key="ofs_filter_from",
-        )
-    with filter_cols[1]:
-        filt_to = st.date_input(
-            "To date",
-            value=today,
-            key="ofs_filter_to",
-        )
-    with filter_cols[2]:
-        search_term = st.text_input(
-            "Search (not used yet)",
-            key="ofs_filter_search",
-        ).strip().lower()
-
-    # ---- Load & display records (single table with actions) ----
     with get_session() as sess:
         rows = (
             sess.query(OFSProductionEvacuationRecord)
@@ -716,6 +936,41 @@ def render_ofs_production_page(active_location_id: int, loc: Any, user: Dict[str
             .all()
         )
 
+    ofs_dates = [r.date for r in rows if isinstance(r.date, date)]
+    ofs_min_date, ofs_max_date = _derive_filter_bounds(ofs_dates)
+    ofs_from_default = _ensure_date_key_in_bounds(
+        "ofs_filter_from", ofs_min_date, ofs_max_date, ofs_min_date
+    )
+    ofs_to_default = _ensure_date_key_in_bounds(
+        "ofs_filter_to", ofs_min_date, ofs_max_date, ofs_max_date
+    )
+
+    # ---- Filters ----
+    st.markdown("##### Live Filters")
+    filter_cols = st.columns([0.3, 0.3, 0.4])
+    with filter_cols[0]:
+        filt_from = st.date_input(
+            "From date",
+            value=ofs_from_default,
+            min_value=ofs_min_date,
+            max_value=ofs_max_date,
+            key="ofs_filter_from",
+        )
+    with filter_cols[1]:
+        filt_to = st.date_input(
+            "To date",
+            value=ofs_to_default,
+            min_value=ofs_min_date,
+            max_value=ofs_max_date,
+            key="ofs_filter_to",
+        )
+    with filter_cols[2]:
+        search_term = st.text_input(
+            "Search (not used yet)",
+            key="ofs_filter_search",
+        ).strip().lower()
+
+    # ---- Load & display records (single table with actions) ----
     records_list = []
     for r in rows:
         records_list.append(
@@ -879,23 +1134,6 @@ def render_ofs_reports_tab(active_location_id: int, loc: Any, user: Optional[Dic
 
     st.subheader("OFS Production & Evacuation Report")
 
-    # ---- Live Filters ----
-    with st.container(border=True):
-        c1, c2 = st.columns([0.5, 0.5])
-        with c1:
-            f_from: date = st.date_input(
-                "From",
-                value=date.today() - timedelta(days=14),
-                key="ofs_rpt_from",
-            )
-        with c2:
-            f_to: date = st.date_input(
-                "To",
-                value=date.today(),
-                key="ofs_rpt_to",
-            )
-
-    # ---- Load records from DB ----
     with get_session() as s:
         rows = (
             s.query(OFSProductionEvacuationRecord)
@@ -921,6 +1159,34 @@ def render_ofs_reports_tab(active_location_id: int, loc: Any, user: Optional[Dic
         )
 
     df = pd.DataFrame(data)
+    ofs_report_dates = df["Date"].tolist() if not df.empty else []
+    rpt_min, rpt_max = _derive_filter_bounds(ofs_report_dates)
+    rpt_from_default = _ensure_date_key_in_bounds(
+        "ofs_rpt_from", rpt_min, rpt_max, rpt_min
+    )
+    rpt_to_default = _ensure_date_key_in_bounds(
+        "ofs_rpt_to", rpt_min, rpt_max, rpt_max
+    )
+
+    # ---- Live Filters ----
+    with st.container(border=True):
+        c1, c2 = st.columns([0.5, 0.5])
+        with c1:
+            f_from: date = st.date_input(
+                "From",
+                value=rpt_from_default,
+                min_value=rpt_min,
+                max_value=rpt_max,
+                key="ofs_rpt_from",
+            )
+        with c2:
+            f_to: date = st.date_input(
+                "To",
+                value=rpt_to_default,
+                min_value=rpt_min,
+                max_value=rpt_max,
+                key="ofs_rpt_to",
+            )
 
     display_cols = [
         "S.No",
@@ -1876,7 +2142,14 @@ def _generate_production_pdf(df: pd.DataFrame, loc_name: str, loc_code: str, dfr
 
 # --------------------------------------------------------------------
 # PDF generator for tanker details (Aggu Dispatched & Ndoni Receipt)
-def _generate_tanker_details_pdf(df: pd.DataFrame, title: str, dfrom: date, dto: date) -> bytes:
+def _generate_tanker_details_pdf(
+    df: pd.DataFrame,
+    title: str,
+    dfrom: date,
+    dto: date,
+    summary_row: Optional[list[Any]] = None,
+    summary_pairs: Optional[list[tuple[str, Any]]] = None,
+) -> bytes:
     """
     Build a simple PDF summarizing tanker details for Aggu or Ndoni.
 
@@ -1927,11 +2200,13 @@ def _generate_tanker_details_pdf(df: pd.DataFrame, title: str, dfrom: date, dto:
     elements.append(Paragraph(subtitle, sub_style))
     elements.append(Spacer(1, 0.3 * cm))
     # Build table data from DataFrame
+    header_count = 0
     if df.empty:
         table_data = [["No records found"]]
         col_widths = [doc.width]
     else:
         headers = list(df.columns)
+        header_count = len(headers)
         table_data = [headers]
         for _, r in df.iterrows():
             row = []
@@ -1963,27 +2238,85 @@ def _generate_tanker_details_pdf(df: pd.DataFrame, title: str, dfrom: date, dto:
                 weights.append(3.0)
             else:
                 weights.append(1.3)
+        if summary_row:
+            padded_row = list(summary_row)
+            if len(padded_row) < header_count:
+                padded_row.extend([""] * (header_count - len(padded_row)))
+            table_data.append(padded_row[:header_count])
         available_width = doc.width
         scale = available_width / sum(weights)
         col_widths = [w * scale for w in weights]
     tbl = Table(table_data, colWidths=col_widths, repeatRows=1)
-    tbl.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f4788")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("ALIGN", (0, 0), (-1, 0), "CENTER"),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, 0), 8),
-                ("ALIGN", (0, 1), (-1, -1), "CENTER"),
-                ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
-                ("FONTSIZE", (0, 1), (-1, -1), 8),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.whitesmoke, colors.HexColor("#f8f9fa")]),
-                ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
-            ]
+    tbl_style_cmds = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f4788")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("ALIGN", (0, 0), (-1, 0), "CENTER"),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, 0), 8),
+        ("ALIGN", (0, 1), (-1, -1), "CENTER"),
+        ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
+        ("FONTSIZE", (0, 1), (-1, -1), 8),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.whitesmoke, colors.HexColor("#f8f9fa")]),
+        ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
+    ]
+    if summary_row and header_count:
+        tbl_style_cmds.append(
+            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#dfe6f1"))
         )
-    )
+        tbl_style_cmds.append(
+            ("TEXTCOLOR", (0, -1), (-1, -1), colors.HexColor("#1f4788"))
+        )
+        tbl_style_cmds.append(
+            ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold")
+        )
+    tbl.setStyle(TableStyle(tbl_style_cmds))
     elements.append(tbl)
+    if summary_pairs:
+        elements.append(Spacer(1, 0.3 * cm))
+        grid_items = summary_pairs[:]
+        target_cells = 10  # 2 rows x 5 columns
+        while len(grid_items) < target_cells:
+            grid_items.append(("", ""))
+        cell_paragraphs: list[list[Any]] = []
+        cols = 5
+        col_width = doc.width / cols
+        for row_idx in range(2):
+            row_cells: list[Any] = []
+            for col_idx in range(cols):
+                name, val = grid_items[row_idx * cols + col_idx]
+                if name:
+                    if isinstance(val, (int, float)):
+                        val_str = f"{float(val):,.2f}"
+                    else:
+                        val_str = str(val)
+                    cell_html = (
+                        f"<font size=9 color='#0f172a'>{html.escape(str(name))}:</font><br/>"
+                        f"<font size=10 color='#0f172a'><b>{html.escape(val_str)}</b></font>"
+                    )
+                else:
+                    cell_html = ""
+                row_cells.append(Paragraph(cell_html, styles["Normal"]))
+            cell_paragraphs.append(row_cells)
+        summary_table = Table(cell_paragraphs, colWidths=[col_width] * cols)
+        summary_table.setStyle(
+            TableStyle(
+                [
+                    ("BOX", (0, 0), (-1, -1), 1.2, colors.HexColor("#1f4788")),
+                    ("INNERGRID", (0, 0), (-1, -1), 0, colors.white),
+                    ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("FONTNAME", (0, 0), (-1, -1), "Helvetica"),
+                    ("FONTSIZE", (0, 0), (-1, -1), 9),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ]
+            )
+        )
+        elements.append(Spacer(1, 0.3 * cm))
+        elements.append(Paragraph("<b>Summary Totals</b>", styles["Heading4"]))
+        elements.append(summary_table)
     doc.build(elements)
     pdf_bytes = buffer.getvalue()
     buffer.close()
@@ -2324,29 +2657,46 @@ def render_reports_page():
     is_ndoni_location = "NDONI" in loc_name_upper or "NDONI" in loc_code_upper
     show_river_reports = is_asemoku_location or is_ndoni_location
 
+    def _canon_token(value: str | None) -> str:
+        return "".join(ch for ch in str(value or "").upper() if ch.isalnum())
+
+    loc_token_set = {
+        _canon_token(loc.code),
+        _canon_token(loc.name),
+        _canon_token(f"{loc.name}{loc.code}"),
+    }
+    lagos_tokens = {"LAGOSHO", "HO", "LAGOS"}
+    is_lagos_ho = bool(loc_token_set & lagos_tokens)
+
     # -------- Tabs --------
     # Added "TANKER DETAILS" as a fifth tab for tanker movement comparisons (Aggu & Ndoni)
     tab_labels = [
         "BFS VS JETTY",
         "JETTY METER RECORDS",
         "CONDENSATE RECEIPT",
-        "PRODUCTION",
+        "BFS PRODUCTION",
         "TANKER DETAILS",
     ]
     river_tab = None
     produced_tab = None
-    river_index = produced_index = None
+    daily_tab = None
+    river_index = produced_index = daily_index = None
     if show_river_reports:
         river_index = len(tab_labels)
         tab_labels.append("River Draft")
         produced_index = len(tab_labels)
         tab_labels.append("Produced Water")
+    if is_lagos_ho:
+        daily_index = len(tab_labels)
+        tab_labels.append("DAILY PRODUCTION & EVACUATION")
     tabs = st.tabs(tab_labels)
     tab1, tab2, tab3, tab4, tab5 = tabs[:5]
     if river_index is not None:
         river_tab = tabs[river_index]
     if produced_index is not None:
         produced_tab = tabs[produced_index]
+    if daily_index is not None:
+        daily_tab = tabs[daily_index]
 
     # Immediately render tanker details tab (tab5) content.  This ensures that the Tanker Details
     # tab is properly registered and can be displayed alongside other report tabs.
@@ -2359,23 +2709,43 @@ def render_reports_page():
     if river_tab is not None:
         with river_tab:
             st.subheader("River Draft Records")
+            river_df = pd.DataFrame(load_river_draft_records(active_location_id, limit=3000))
+            if not river_df.empty:
+                river_df["Date"] = pd.to_datetime(river_df["Date"]).dt.date
+            river_dates = river_df["Date"].tolist() if not river_df.empty else []
+            rpt_river_min, rpt_river_max = _derive_filter_bounds(river_dates)
+            rpt_river_from_default = _ensure_date_key_in_bounds(
+                f"report_river_from_{active_location_id}",
+                rpt_river_min,
+                rpt_river_max,
+                rpt_river_min,
+            )
+            rpt_river_to_default = _ensure_date_key_in_bounds(
+                f"report_river_to_{active_location_id}",
+                rpt_river_min,
+                rpt_river_max,
+                rpt_river_max,
+            )
+
             filters = st.columns(2)
             with filters[0]:
                 river_from = st.date_input(
                     "From date",
-                    value=date.today() - timedelta(days=14),
+                    value=rpt_river_from_default,
+                    min_value=rpt_river_min,
+                    max_value=rpt_river_max,
                     key=f"report_river_from_{active_location_id}",
                 )
             with filters[1]:
                 river_to = st.date_input(
                     "To date",
-                    value=date.today(),
+                    value=rpt_river_to_default,
+                    min_value=rpt_river_min,
+                    max_value=rpt_river_max,
                     key=f"report_river_to_{active_location_id}",
                 )
 
-            river_df = pd.DataFrame(load_river_draft_records(active_location_id, limit=3000))
             if not river_df.empty:
-                river_df["Date"] = pd.to_datetime(river_df["Date"]).dt.date
                 if river_from:
                     river_df = river_df[river_df["Date"] >= river_from]
                 if river_to:
@@ -2437,23 +2807,43 @@ def render_reports_page():
     if produced_tab is not None:
         with produced_tab:
             st.subheader("Produced Water Records")
+            pw_df = pd.DataFrame(load_produced_water_records(active_location_id, limit=3000))
+            if not pw_df.empty:
+                pw_df["Date"] = pd.to_datetime(pw_df["Date"]).dt.date
+            report_pw_dates = pw_df["Date"].tolist() if not pw_df.empty else []
+            rpt_pw_min, rpt_pw_max = _derive_filter_bounds(report_pw_dates)
+            rpt_pw_from_default = _ensure_date_key_in_bounds(
+                f"report_pw_from_{active_location_id}",
+                rpt_pw_min,
+                rpt_pw_max,
+                rpt_pw_min,
+            )
+            rpt_pw_to_default = _ensure_date_key_in_bounds(
+                f"report_pw_to_{active_location_id}",
+                rpt_pw_min,
+                rpt_pw_max,
+                rpt_pw_max,
+            )
+
             filters = st.columns(2)
             with filters[0]:
                 pw_from = st.date_input(
                     "From date",
-                    value=date.today() - timedelta(days=14),
+                    value=rpt_pw_from_default,
+                    min_value=rpt_pw_min,
+                    max_value=rpt_pw_max,
                     key=f"report_pw_from_{active_location_id}",
                 )
             with filters[1]:
                 pw_to = st.date_input(
                     "To date",
-                    value=date.today(),
+                    value=rpt_pw_to_default,
+                    min_value=rpt_pw_min,
+                    max_value=rpt_pw_max,
                     key=f"report_pw_to_{active_location_id}",
                 )
 
-            pw_df = pd.DataFrame(load_produced_water_records(active_location_id, limit=3000))
             if not pw_df.empty:
-                pw_df["Date"] = pd.to_datetime(pw_df["Date"]).dt.date
                 if pw_from:
                     pw_df = pw_df[pw_df["Date"] >= pw_from]
                 if pw_to:
@@ -2511,6 +2901,292 @@ def render_reports_page():
                     use_container_width=True,
                 ):
                     _open_pdf_blob(pw_pdf)
+
+    if daily_tab is not None:
+        with daily_tab:
+            st.subheader("DAILY PRODUCTION & EVACUATION")
+            st.caption("Date-wise production, evacuation, and FSO receipt snapshot (Lagos HO view).")
+
+            default_daily_to = date.today()
+            default_daily_from = default_daily_to - timedelta(days=14)
+            filter_cols = st.columns(2)
+            daily_from = filter_cols[0].date_input(
+                "From date",
+                value=default_daily_from,
+                key="lagos_daily_from",
+            )
+            daily_to = filter_cols[1].date_input(
+                "To date",
+                value=default_daily_to,
+                key="lagos_daily_to",
+            )
+
+            if daily_from > daily_to:
+                st.error("From date cannot be after To date.")
+            else:
+                with get_session() as s_locations:
+                    location_entries = [
+                        {"id": entry.id, "code": entry.code or "", "name": entry.name or ""}
+                        for entry in s_locations.query(Location).all()
+                    ]
+
+                def _resolve_location(token_set: set[str]) -> dict | None:
+                    canon_targets = {_canon_token(tok) for tok in token_set}
+                    for entry in location_entries:
+                        entry_tokens = {_canon_token(entry["code"]), _canon_token(entry["name"])}
+                        if entry_tokens & canon_targets:
+                            return entry
+                    return None
+
+                loc_aggu = _resolve_location({"AGGU"})
+                loc_asemoku = _resolve_location({"JETTY", "ASEMOKU", "ASEMOKUJETTY"})
+                loc_bfs = _resolve_location({"BFS", "BENEKU"})
+                loc_oguali = _resolve_location({"OGUALI", "OML157", "OGUALIOML157"})
+                loc_utapate = _resolve_location({"UTAPATE", "OML13", "OML-13"})
+                loc_agge = _resolve_location({"AGGE"})
+
+                missing_locations = []
+                if not loc_aggu:
+                    missing_locations.append("Aggu")
+                if not loc_asemoku:
+                    missing_locations.append("Asemoku Jetty")
+                if not loc_bfs:
+                    missing_locations.append("Beneku (BFS)")
+                if not loc_oguali:
+                    missing_locations.append("Oguali (OML-157)")
+                if not loc_utapate:
+                    missing_locations.append("Utapate (OML-13)")
+                if not loc_agge:
+                    missing_locations.append("Agge (FSO)")
+                if missing_locations:
+                    st.warning("Location mapping missing for: " + ", ".join(missing_locations))
+
+                def _find_col_case(df: pd.DataFrame, candidates: list[str]) -> str | None:
+                    if df is None or df.empty:
+                        return None
+                    for cand in candidates:
+                        if cand in df.columns:
+                            return cand
+                    lower_map = {str(col).strip().lower(): col for col in df.columns}
+                    for cand in candidates:
+                        key = cand.strip().lower()
+                        if key in lower_map:
+                            return lower_map[key]
+                    return None
+
+                def _mb_series(loc_entry: dict | None, candidates: list[str], label: str) -> dict[date, float]:
+                    if not loc_entry:
+                        return {}
+                    try:
+                        rows = MBC.calculate_material_balance(
+                            None,
+                            (loc_entry["code"] or "").upper(),
+                            daily_from,
+                            daily_to,
+                            location_id=loc_entry["id"],
+                            debug=False,
+                        ) or []
+                    except Exception as ex:
+                        st.warning(f"Unable to load {label}: {ex}")
+                        return {}
+                    if not rows:
+                        return {}
+                    df = pd.DataFrame(rows)
+                    if df.empty or "Date" not in df.columns:
+                        return {}
+                    df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.date
+                    column = _find_col_case(df, candidates)
+                    if not column:
+                        return {}
+                    df[column] = pd.to_numeric(df[column], errors="coerce").fillna(0.0)
+                    return {
+                        row["Date"]: float(row[column])
+                        for _, row in df.iterrows()
+                        if isinstance(row["Date"], date)
+                    }
+
+                def _gpp_series(loc_entry: dict | None, column_name: str, label: str) -> dict[date, float]:
+                    if not loc_entry:
+                        return {}
+                    try:
+                        records = load_gpp_production_records(loc_entry["id"], limit=2000)
+                    except Exception as ex:
+                        st.warning(f"Unable to load {label}: {ex}")
+                        return {}
+                    if not records:
+                        return {}
+                    df = pd.DataFrame(records)
+                    if df.empty or column_name not in df.columns:
+                        return {}
+                    df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.date
+                    df[column_name] = pd.to_numeric(df[column_name], errors="coerce").fillna(0.0)
+                    df = df[(df["Date"] >= daily_from) & (df["Date"] <= daily_to)]
+                    return {
+                        row["Date"]: float(row[column_name])
+                        for _, row in df.iterrows()
+                        if isinstance(row["Date"], date)
+                    }
+
+                def _ofs_series(loc_entry: dict | None, label: str) -> tuple[dict[date, float], dict[date, float]]:
+                    oguali_map: dict[date, float] = {}
+                    ukpichi_map: dict[date, float] = {}
+                    if not loc_entry:
+                        return oguali_map, ukpichi_map
+                    try:
+                        with get_session() as s_ofs:
+                            rows = (
+                                s_ofs.query(OFSProductionEvacuationRecord)
+                                .filter(
+                                    OFSProductionEvacuationRecord.location_id == loc_entry["id"],
+                                    OFSProductionEvacuationRecord.date >= daily_from,
+                                    OFSProductionEvacuationRecord.date <= daily_to,
+                                )
+                                .all()
+                            )
+                    except Exception as ex:
+                        st.warning(f"Unable to load {label}: {ex}")
+                        return oguali_map, ukpichi_map
+                    for row in rows:
+                        oguali_map[row.date] = float(row.oguali_production or 0.0)
+                        uk_val = float(row.ukpichi_production or 0.0)
+                        other_val = float(row.other_locations or 0.0)
+                        ukpichi_map[row.date] = uk_val + other_val
+                    return oguali_map, ukpichi_map
+
+                def _fso_receipt_series(loc_entry: dict | None, vessel_name: str, label: str) -> dict[date, float]:
+                    if not loc_entry:
+                        return {}
+                    try:
+                        from models import FSOOperation
+                        with get_session() as s_fso:
+                            rows = (
+                                s_fso.query(FSOOperation.date, FSOOperation.operation, FSOOperation.net_receipt_dispatch)
+                                .filter(
+                                    FSOOperation.location_id == loc_entry["id"],
+                                    FSOOperation.fso_vessel == vessel_name,
+                                    FSOOperation.date >= daily_from,
+                                    FSOOperation.date <= daily_to,
+                                )
+                                .all()
+                            )
+                    except Exception as ex:
+                        st.warning(f"Unable to load {label}: {ex}")
+                        return {}
+                    result: dict[date, float] = defaultdict(float)
+                    for dt_val, op_val, qty_val in rows:
+                        op_text = str(op_val or "").strip().lower()
+                        if op_text.startswith("receipt"):
+                            result[dt_val] += float(qty_val or 0.0)
+                    return dict(result)
+
+                aggu_series = _mb_series(loc_aggu, ["Receipt", "Receipts"], "Aggu receipt")
+                anz_series = _mb_series(loc_asemoku, ["ANZ Receipt"], "ANZ receipt")
+                gpp_series = _gpp_series(loc_bfs, "Total GPP Production", "Total GPP production")
+                okw_series = _gpp_series(loc_bfs, "OKW Production", "OKW production")
+                oguali_series, ukpichi_series = _ofs_series(loc_oguali, "OFS production")
+                utapate_series = _mb_series(loc_utapate, ["Receipt", "Receipts"], "Utapate receipt")
+                tanvi_series = _fso_receipt_series(loc_agge, "MT TULJA TANVI", "Tanvi receipts")
+                kalyani_series = _fso_receipt_series(loc_utapate, "MT TULJA KALYANI", "Kalyani receipts")
+
+                date_range = pd.date_range(daily_from, daily_to)
+                rows: list[dict[str, Any]] = []
+                for dt_val in date_range:
+                    day = dt_val.date()
+                    aggu_val = aggu_series.get(day, 0.0)
+                    anz_val = anz_series.get(day, 0.0)
+                    gpp_val = gpp_series.get(day, 0.0)
+                    oguali_val = oguali_series.get(day, 0.0)
+                    okw_val = okw_series.get(day, 0.0)
+                    ukpichi_val = ukpichi_series.get(day, 0.0)
+                    total_psc = aggu_val + anz_val + gpp_val + oguali_val + okw_val + ukpichi_val
+                    row = {
+                        "Date": day,
+                        "AGGU": aggu_val,
+                        "ANIEZE & ENYIE": anz_val,
+                        "GPP": gpp_val,
+                        "OGUALI": oguali_val,
+                        "OKW": okw_val,
+                        "UKPICHI": ukpichi_val,
+                        "TOTAL PSC PRODUCTION": total_psc,
+                        "TANVI RECEIPT": tanvi_series.get(day, 0.0),
+                        "UTAPATE": utapate_series.get(day, 0.0),
+                        "KALYANI RECEIPT": kalyani_series.get(day, 0.0),
+                    }
+                    rows.append(row)
+
+                daily_df = pd.DataFrame(rows)
+                if daily_df.empty:
+                    st.info("No production/evacuation data found for the selected period.")
+                else:
+                    daily_df["Date"] = pd.to_datetime(daily_df["Date"])
+                    numeric_columns = [col for col in daily_df.columns if col != "Date"]
+                    totals = {col: float(daily_df[col].sum()) for col in numeric_columns}
+                    st.markdown("##### Totals (Selected Range)")
+                    totals_df = pd.DataFrame([totals])
+                    st.dataframe(
+                        totals_df.style.format({col: "{:,.2f}" for col in totals_df.columns}),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                    display_df = daily_df.copy()
+                    display_df["Date"] = display_df["Date"].dt.strftime("%d-%b-%Y")
+                    st.dataframe(
+                        display_df.style.format({col: "{:,.2f}" for col in numeric_columns}),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+                    export_df = daily_df.copy()
+                    export_df["Date"] = export_df["Date"].dt.strftime("%Y-%m-%d")
+                    csv_bytes = export_df.to_csv(index=False).encode("utf-8")
+                    xlsx_buffer = BytesIO()
+                    with pd.ExcelWriter(xlsx_buffer, engine="xlsxwriter") as writer:
+                        export_df.to_excel(writer, index=False, sheet_name="DailyProduction")
+                    xlsx_bytes = xlsx_buffer.getvalue()
+                    pdf_title = "DATE-WISE PRODUCTION, EVACUATION & FSO RECEIPT"
+                    pdf_df = export_df.copy()
+                    pdf_columns = list(export_df.columns)
+                    pdf_summary_row: list[Any] = []
+                    for col in pdf_columns:
+                        if col == "Date":
+                            pdf_summary_row.append("TOTAL")
+                        else:
+                            pdf_summary_row.append(totals.get(col, 0.0))
+                    pdf_summary_pairs = [(col, totals.get(col, 0.0)) for col in numeric_columns]
+                    pdf_bytes = _generate_tanker_details_pdf(
+                        pdf_df,
+                        pdf_title,
+                        daily_from,
+                        daily_to,
+                        summary_row=pdf_summary_row,
+                        summary_pairs=pdf_summary_pairs,
+                    )
+
+                    file_stub = f"daily_production_{daily_from}_{daily_to}".replace(" ", "_")
+                    btn_cols = st.columns(4)
+                    btn_cols[0].download_button(
+                        "📄 CSV",
+                        data=csv_bytes,
+                        file_name=f"{file_stub}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                    )
+                    btn_cols[1].download_button(
+                        "📊 XLSX",
+                        data=xlsx_bytes,
+                        file_name=f"{file_stub}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+                    btn_cols[2].download_button(
+                        "📕 PDF",
+                        data=pdf_bytes,
+                        file_name=f"{file_stub}.pdf",
+                        mime="application/pdf",
+                        use_container_width=True,
+                    )
+                    if btn_cols[3].button("👁️ View PDF", key="daily_production_pdf_view", use_container_width=True):
+                        _open_pdf_blob(pdf_bytes, filename=f"{file_stub}.pdf")
 
 
     # ======================================================================
@@ -5958,16 +6634,23 @@ if page == "Home":
     with d2:
         st.write(f"Showing **{_selected_date.strftime('%d-%b-%Y')}**")
 
+    prev_summary_date = _selected_date - timedelta(days=1)
+
     # Defaults
     prod_bbl = 0.0
     evac_bbl = 0.0
-    fso_receipt_bbl = None  # renders as "—" if None
-    fso_stock_bbl = None    # renders as "—" if None
+    prev_prod_bbl = None
+    prev_evac_bbl = None
+    fso_receipt_bbl = None  # renders as "-" if None
+    fso_stock_bbl = None    # renders as "-" if None
 
     # OFS (Oguali) specific placeholders (wired to OFS Production & Evacuation data)
     ofs_oguali_prod_bbl = 0.0
     ofs_ukpichi_prod_bbl = 0.0
     ofs_other_prod_bbl = 0.0
+    prev_ofs_oguali_prod_bbl = None
+    prev_ofs_ukpichi_prod_bbl = None
+    prev_ofs_other_prod_bbl = None
     ofs_evacuation_bbl = 0.0
     ofs_tankers_oguali = 0.0
     ofs_tankers_ukpichi = 0.0
@@ -5977,10 +6660,21 @@ if page == "Home":
     anz_prod_bbl = None
     okw_receipt_bbl = None
     dispatch_barge_bbl = None
+    produced_water_bbl = None
+    prev_anz_prod_bbl = None
+    prev_okw_receipt_bbl = None
+    prev_produced_water_bbl = None
+    river_draft_value = None
+    rainfall_value = None
+    prev_river_draft_value = None
+    prev_rainfall_value = None
+    river_display_date = None
 
     # Beneku (BFS)-specific values
     okw_prod_bbl = None
     gpp_prod_bbl = None
+    prev_okw_prod_bbl = None
+    prev_gpp_prod_bbl = None
     bfs_evac_bbl = None
 
     # Agge-specific dashboard cards
@@ -5996,6 +6690,9 @@ if page == "Home":
     nd_tankers_from_aggu = None
     nd_tankers_from_ofs = None
     nd_other_tankers = None
+    prev_nd_receipt_agu_bbl = None
+    prev_nd_receipt_ofs_bbl = None
+    prev_nd_other_rcpt_bbl = None
 
     # Location flags
     is_asemoku = False
@@ -6022,8 +6719,9 @@ if page == "Home":
         is_aggu    = bool(_loc_keys & {"AGGU"})
         is_agge    = bool(_loc_keys & {"AGGE"})
         is_ndoni   = bool(_loc_keys & {"NDONI"})
-        # Beneku (BFS) – handle code or name
+        # Beneku (BFS) - handle code or name
         is_bfs     = bool(_loc_keys & {"BFS", "BENEKU", "BENEKU(BFS)"})
+        is_utapate = bool(_loc_keys & {"UTAPATE", "OML13", "OML-13"})
         # Oguali (OML-157) – OFS Production & Evacuation summary dashboard
         is_ofs_oguali = bool(
             _loc_keys
@@ -6035,6 +6733,72 @@ if page == "Home":
             }
         )
 
+        if is_asemoku or is_ndoni:
+            river_target_date = _selected_date + timedelta(days=1)
+            river_display_date = river_target_date
+            rd_row = (
+                s.query(RiverDraftRecord)
+                .filter(
+                    RiverDraftRecord.location_id == active_location_id,
+                    RiverDraftRecord.date == river_target_date,
+                )
+                .order_by(RiverDraftRecord.id.desc())
+                .first()
+            )
+            if rd_row:
+                try:
+                    river_draft_value = float(getattr(rd_row, "river_draft_m", 0.0) or 0.0)
+                except Exception:
+                    river_draft_value = 0.0
+                try:
+                    rainfall_value = float(getattr(rd_row, "rainfall_cm", 0.0) or 0.0)
+                except Exception:
+                    rainfall_value = 0.0
+
+            prev_date = river_target_date - timedelta(days=1)
+            prev_row = (
+                s.query(RiverDraftRecord)
+                .filter(
+                    RiverDraftRecord.location_id == active_location_id,
+                    RiverDraftRecord.date == prev_date,
+                )
+                .order_by(RiverDraftRecord.id.desc())
+                .first()
+            )
+            if prev_row:
+                try:
+                    prev_river_draft_value = float(getattr(prev_row, "river_draft_m", 0.0) or 0.0)
+                except Exception:
+                    prev_river_draft_value = 0.0
+                try:
+                    prev_rainfall_value = float(getattr(prev_row, "rainfall_cm", 0.0) or 0.0)
+                except Exception:
+                    prev_rainfall_value = 0.0
+
+        if is_asemoku:
+            pw_rows = (
+                s.query(ProducedWaterRecord)
+                .filter(
+                    ProducedWaterRecord.location_id == active_location_id,
+                    ProducedWaterRecord.date == _selected_date,
+                )
+                .all()
+            )
+            if pw_rows:
+                produced_water_bbl = sum(float(getattr(row, "produced_water_bbl", 0.0) or 0.0) for row in pw_rows)
+            pw_prev_rows = (
+                s.query(ProducedWaterRecord)
+                .filter(
+                    ProducedWaterRecord.location_id == active_location_id,
+                    ProducedWaterRecord.date == prev_summary_date,
+                )
+                .all()
+            )
+            if pw_prev_rows:
+                prev_produced_water_bbl = sum(
+                    float(getattr(row, "produced_water_bbl", 0.0) or 0.0) for row in pw_prev_rows
+                )
+
         # -------- OFS (Oguali) values from production & evacuation records --------
         if is_ofs_oguali:
             ofs_rows = (
@@ -6045,21 +6809,34 @@ if page == "Home":
                 )
                 .all()
             )
+            ofs_prev_rows = (
+                s.query(OFSProductionEvacuationRecord)
+                .filter(
+                    OFSProductionEvacuationRecord.location_id == active_location_id,
+                    OFSProductionEvacuationRecord.date == prev_summary_date,
+                )
+                .all()
+            )
+
+            def _ofs_sum(rows, attr: str) -> float:
+                return sum(float(getattr(row, attr) or 0.0) for row in rows or [])
 
             if ofs_rows:
-                def _ofs_sum(attr: str) -> float:
-                    return sum(float(getattr(row, attr) or 0.0) for row in ofs_rows)
-
-                ofs_oguali_prod_bbl = _ofs_sum("oguali_production")
-                ofs_ukpichi_prod_bbl = _ofs_sum("ukpichi_production")
-                ofs_other_prod_bbl = _ofs_sum("other_locations")
-                ofs_evacuation_bbl = _ofs_sum("evacuation")
-                ofs_tankers_oguali = _ofs_sum("tankers_oguali")
-                ofs_tankers_ukpichi = _ofs_sum("tankers_ukpichi")
-                ofs_tankers_other = _ofs_sum("other_tankers")
+                ofs_oguali_prod_bbl = _ofs_sum(ofs_rows, "oguali_production")
+                ofs_ukpichi_prod_bbl = _ofs_sum(ofs_rows, "ukpichi_production")
+                ofs_other_prod_bbl = _ofs_sum(ofs_rows, "other_locations")
+                ofs_evacuation_bbl = _ofs_sum(ofs_rows, "evacuation")
+                ofs_tankers_oguali = _ofs_sum(ofs_rows, "tankers_oguali")
+                ofs_tankers_ukpichi = _ofs_sum(ofs_rows, "tankers_ukpichi")
+                ofs_tankers_other = _ofs_sum(ofs_rows, "other_tankers")
+            if ofs_prev_rows:
+                prev_ofs_oguali_prod_bbl = _ofs_sum(ofs_prev_rows, "oguali_production")
+                prev_ofs_ukpichi_prod_bbl = _ofs_sum(ofs_prev_rows, "ukpichi_production")
+                prev_ofs_other_prod_bbl = _ofs_sum(ofs_prev_rows, "other_locations")
 
         # -------- Material Balance for selected date (generic) --------
         df_mb = None
+        df_mb_prev = None
         try:
             from material_balance_calculator import MaterialBalanceCalculator as MBCalc
             mb_rows = MBCalc.calculate_material_balance(
@@ -6072,13 +6849,30 @@ if page == "Home":
             )
             if mb_rows:
                 df_mb = pd.DataFrame(mb_rows)
-                # Generic (for locations that use "Receipt"/"Dispatch" columns)
-                if "Receipt" in df_mb.columns:
-                    prod_bbl = float(pd.to_numeric(df_mb["Receipt"], errors="coerce").fillna(0).sum())
-                if "Dispatch" in df_mb.columns:
-                    evac_bbl = float(pd.to_numeric(df_mb["Dispatch"], errors="coerce").fillna(0).sum())
+            prev_rows = MBCalc.calculate_material_balance(
+                entries=None,
+                location_code=(loc_code or "").upper(),
+                date_from=prev_summary_date,
+                date_to=prev_summary_date,
+                location_id=active_location_id,
+                debug=False,
+            )
+            if prev_rows:
+                df_mb_prev = pd.DataFrame(prev_rows)
         except Exception:
             pass
+
+        # Generic (for locations that use "Receipt"/"Dispatch" columns)
+        if df_mb is not None:
+            if "Receipt" in df_mb.columns:
+                prod_bbl = float(pd.to_numeric(df_mb["Receipt"], errors="coerce").fillna(0).sum())
+            if "Dispatch" in df_mb.columns:
+                evac_bbl = float(pd.to_numeric(df_mb["Dispatch"], errors="coerce").fillna(0).sum())
+        if df_mb_prev is not None:
+            if "Receipt" in df_mb_prev.columns:
+                prev_prod_bbl = float(pd.to_numeric(df_mb_prev["Receipt"], errors="coerce").fillna(0).sum())
+            if "Dispatch" in df_mb_prev.columns:
+                prev_evac_bbl = float(pd.to_numeric(df_mb_prev["Dispatch"], errors="coerce").fillna(0).sum())
 
         # Helper to find columns case/space insensitive
         def _find_col(df: pd.DataFrame, candidates):
@@ -6127,11 +6921,36 @@ if page == "Home":
                 val = _sum_bbl(df_mb, c_disp_barge)
                 if val is not None:
                     dispatch_barge_bbl = val
+        if is_asemoku and df_mb_prev is not None:
+            c_prev_anz = _find_col(df_mb_prev, ["ANZ Receipt"])
+            c_prev_okw = _find_col(df_mb_prev, ["OKW Receipt"])
+            if c_prev_anz:
+                val = _sum_bbl(df_mb_prev, c_prev_anz)
+                if val is not None:
+                    prev_anz_prod_bbl = val
+            if c_prev_okw:
+                val = _sum_bbl(df_mb_prev, c_prev_okw)
+                if val is not None:
+                    prev_okw_receipt_bbl = val
 
         # -------- Beneku (BFS) specific mapping (Production tab + Evacuation from MB) --------
         if is_bfs:
             try:
                 from models import GPPProductionRecord
+                def _calc_bfs_totals(rows):
+                    if not rows:
+                        return None, None
+                    okw_total = sum(float(r.okw_production or 0.0) for r in rows)
+                    gpp_total = sum(
+                        float(
+                            r.total_production
+                            if r.total_production is not None
+                            else (r.gpp1_production or 0.0) + (r.gpp2_production or 0.0)
+                        )
+                        for r in rows
+                    )
+                    return okw_total, gpp_total
+
                 prod_rows = (
                     s.query(GPPProductionRecord)
                     .filter(
@@ -6140,16 +6959,18 @@ if page == "Home":
                     )
                     .all()
                 )
-                if prod_rows:
-                    okw_prod_bbl = sum(float(r.okw_production or 0.0) for r in prod_rows)
-                    gpp_prod_bbl = sum(
-                        float(
-                            r.total_production
-                            if r.total_production is not None
-                            else (r.gpp1_production or 0.0) + (r.gpp2_production or 0.0)
-                        )
-                        for r in prod_rows
+                prev_prod_rows = (
+                    s.query(GPPProductionRecord)
+                    .filter(
+                        GPPProductionRecord.location_id == active_location_id,
+                        GPPProductionRecord.date == prev_summary_date,
                     )
+                    .all()
+                )
+                if prod_rows:
+                    okw_prod_bbl, gpp_prod_bbl = _calc_bfs_totals(prod_rows)
+                if prev_prod_rows:
+                    prev_okw_prod_bbl, prev_gpp_prod_bbl = _calc_bfs_totals(prev_prod_rows)
             except Exception:
                 pass
 
@@ -6272,34 +7093,36 @@ if page == "Home":
                             agge_fso_stock_bbl = None
 
         # -------- Ndoni specific mapping --------
-        nd_receipt_agu_bbl = nd_receipt_ofs_bbl = nd_other_rcpt_bbl = nd_dispatch_barge_bbl = None
-        if is_ndoni and df_mb is not None and not df_mb.empty:
-            cols_raw = list(df_mb.columns)
+        def _ndoni_values_from_df(df: pd.DataFrame):
+            if df is None or df.empty:
+                return None, None, None, None
+
+            cols_raw = list(df.columns)
+
             def _col_by_idx(i):
                 try:
                     return cols_raw[i]
                 except Exception:
                     return None
-            # When working with the Ndoni material balance table, the column names can vary slightly
-            # depending on the data source.  In some cases, "Receipt from Agu" may be written in
-            # uppercase ("AGU"), have different capitalization, or include units such as "(bbls)".
-            # To ensure we map the correct column regardless of these variations, we look for a
-            # number of possible name candidates.  If none of these are found, we fall back to
-            # grabbing the 3rd column (0‑based index 2) from the DataFrame, which corresponds to
-            # the "Receipt from Agu" column on the material balance page for Ndoni.
 
             agu_candidates = [
-                "Receipt from Agu", "Receipt from agu", "Receipt from AGU",
-                "Receipt Agu", "Receipt AGU", "Receipt From Agu",
-                "Receipt from Agu (bbls)", "Receipt from AGU (bbls)",
-                "Receipt Agu (bbls)", "Receipt AGU (bbls)"
+                "Receipt from Agu",
+                "Receipt from agu",
+                "Receipt from AGU",
+                "Receipt Agu",
+                "Receipt AGU",
+                "Receipt From Agu",
+                "Receipt from Agu (bbls)",
+                "Receipt from AGU (bbls)",
+                "Receipt Agu (bbls)",
+                "Receipt AGU (bbls)",
             ]
-            c_rcpt_agu = _find_col(df_mb, agu_candidates) or _col_by_idx(2)
-            c_rcpt_ofs = _find_col(df_mb, ["Receipt from OFS", "Receipt from ofs"]) or _col_by_idx(3)
-            c_rcpt_other = _find_col(df_mb, ["Other Receipts", "Other receipts"]) or _col_by_idx(4)
-            c_disp_barge_nd = _find_col(df_mb, ["Dispatch to barge", "Dispatch to Barge"]) or _col_by_idx(5)
+            c_rcpt_agu = _find_col(df, agu_candidates) or _col_by_idx(2)
+            c_rcpt_ofs = _find_col(df, ["Receipt from OFS", "Receipt from ofs"]) or _col_by_idx(3)
+            c_rcpt_other = _find_col(df, ["Other Receipts", "Other receipts"]) or _col_by_idx(4)
+            c_disp_barge_nd = _find_col(df, ["Dispatch to barge", "Dispatch to Barge"]) or _col_by_idx(5)
 
-            first_row = df_mb.iloc[0]
+            first_row = df.iloc[0]
 
             def _value_from_row(col_name):
                 if not col_name:
@@ -6317,10 +7140,27 @@ if page == "Home":
                     except Exception:
                         return None
 
-            nd_receipt_agu_bbl = _value_from_row(c_rcpt_agu)
-            nd_receipt_ofs_bbl = _value_from_row(c_rcpt_ofs)
-            nd_other_rcpt_bbl = _value_from_row(c_rcpt_other)
-            nd_dispatch_barge_bbl = _value_from_row(c_disp_barge_nd)
+            return (
+                _value_from_row(c_rcpt_agu),
+                _value_from_row(c_rcpt_ofs),
+                _value_from_row(c_rcpt_other),
+                _value_from_row(c_disp_barge_nd),
+            )
+
+        nd_receipt_agu_bbl = nd_receipt_ofs_bbl = nd_other_rcpt_bbl = nd_dispatch_barge_bbl = None
+        if is_ndoni:
+            (
+                nd_receipt_agu_bbl,
+                nd_receipt_ofs_bbl,
+                nd_other_rcpt_bbl,
+                nd_dispatch_barge_bbl,
+            ) = _ndoni_values_from_df(df_mb)
+            (
+                prev_nd_receipt_agu_bbl,
+                prev_nd_receipt_ofs_bbl,
+                prev_nd_other_rcpt_bbl,
+                _,
+            ) = _ndoni_values_from_df(df_mb_prev)
 
         if is_ndoni:
             try:
@@ -6574,16 +7414,56 @@ if page == "Home":
     def _fmt(v):
         return f"{v:,.0f}" if isinstance(v, (int, float)) else "—"
 
+    def _value_with_delta(
+        curr: Optional[float],
+        prev: Optional[float],
+        unit: str = "",
+        fmt: str = "{:,.0f}",
+    ) -> str:
+        unit_suffix = f" {unit}" if unit else ""
+
+        def _fmt_value(val: float | None) -> str:
+            if val is None:
+                return "-"
+            try:
+                return fmt.format(val)
+            except Exception:
+                return f"{val}"
+
+        if curr is None:
+            base = "-"
+        else:
+            base = f"{_fmt_value(curr)}{(' ' + unit) if unit else ''}"
+        if curr is None or prev is None:
+            return base
+        diff = curr - prev
+        if abs(diff) < 1e-6:
+            return (
+                f"{base} "
+                f"<span style='color:#6c757d;margin-left:6px;font-size:0.95rem;'>&harr; 0"
+                f"{unit_suffix}</span>"
+            )
+        arrow = "&uarr;" if diff > 0 else "&darr;"
+        color = "#198754" if diff > 0 else "#dc3545"
+        return (
+            f"{base} "
+            f"<span style='color:{color};margin-left:6px;font-size:0.95rem;'>"
+            f"{arrow} {_fmt_value(abs(diff))}{unit_suffix}</span>"
+        )
+
     # --------- Render cards (location-aware layout) ---------
     if is_asemoku:
         # 6 cards: Anz Prod, BFS Receipt, Evacuation, Produced Water, Ullage, Pumpable
         c1, c2, c3, c4, c5, c6 = st.columns(6)
+        anz_html = _value_with_delta(anz_prod_bbl, prev_anz_prod_bbl, "", "{:,.0f}")
+        bfs_html = _value_with_delta(okw_receipt_bbl, prev_okw_receipt_bbl, "", "{:,.0f}")
+        produced_water_html = _value_with_delta(produced_water_bbl, prev_produced_water_bbl, "", "{:,.0f}")
 
         with c1:
             st.markdown(f"""
                 <div class="stat-card">
                     <div class="stat-label">Anz Production</div>
-                    <div class="stat-value">{_fmt(anz_prod_bbl)}</div>
+                    <div class="stat-value">{anz_html}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
             """, unsafe_allow_html=True)
@@ -6592,7 +7472,7 @@ if page == "Home":
             st.markdown(f"""
                 <div class="stat-card">
                     <div class="stat-label">BFS Receipt</div>
-                    <div class="stat-value">{_fmt(okw_receipt_bbl)}</div>
+                    <div class="stat-value">{bfs_html}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
             """, unsafe_allow_html=True)
@@ -6610,7 +7490,7 @@ if page == "Home":
             st.markdown(f"""
                 <div class="stat-card">
                     <div class="stat-label">Produced Water</div>
-                    <div class="stat-value">—</div>
+                    <div class="stat-value">{produced_water_html}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
             """, unsafe_allow_html=True)
@@ -6632,6 +7512,16 @@ if page == "Home":
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
             """, unsafe_allow_html=True)
+
+        rd_html = _value_with_delta(river_draft_value, prev_river_draft_value, "m", "{:.2f}")
+        rain_html = _value_with_delta(rainfall_value, prev_rainfall_value, "cm", "{:.2f}")
+        label = river_display_date.strftime("%d-%b-%Y @ 06:00 hrs") if river_display_date else _selected_date.strftime("%d-%b-%Y")
+        st.markdown(
+            f"<div style='margin-top:0.75rem;font-size:1.05rem;font-weight:600;'>"
+            f"River Draft: {rd_html}<br/>Rainfall: {rain_html}<br/>"
+            f"<span style='color:#6c757d;font-size:0.9rem;'>Data for {label}</span></div>",
+            unsafe_allow_html=True,
+        )
 
     elif is_agge:
         # AGGE: 4 cards - Receipt from Yade, Evacuation (OTR), FSO Receipt, FSO Stock
@@ -6676,13 +7566,16 @@ if page == "Home":
     elif is_ofs_oguali:
         # Oguali/OML-157 summary cards sourced from OFS Production & Evacuation tab
         c1, c2, c3, c4, c5 = st.columns(5)
+        ofs_oguali_html = _value_with_delta(ofs_oguali_prod_bbl, prev_ofs_oguali_prod_bbl, "", "{:,.0f}")
+        ofs_ukpichi_html = _value_with_delta(ofs_ukpichi_prod_bbl, prev_ofs_ukpichi_prod_bbl, "", "{:,.0f}")
+        ofs_other_html = _value_with_delta(ofs_other_prod_bbl, prev_ofs_other_prod_bbl, "", "{:,.0f}")
 
         with c1:
             st.markdown(
                 f"""
                 <div class="stat-card">
                     <div class="stat-label">Oguali Production</div>
-                    <div class="stat-value">{_fmt(ofs_oguali_prod_bbl)}</div>
+                    <div class="stat-value">{ofs_oguali_html}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
                 """,
@@ -6694,7 +7587,7 @@ if page == "Home":
                 f"""
                 <div class="stat-card">
                     <div class="stat-label">Ukpichi Production</div>
-                    <div class="stat-value">{_fmt(ofs_ukpichi_prod_bbl)}</div>
+                    <div class="stat-value">{ofs_ukpichi_html}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
                 """,
@@ -6706,7 +7599,7 @@ if page == "Home":
                 f"""
                 <div class="stat-card">
                     <div class="stat-label">Other Locations Production</div>
-                    <div class="stat-value">{_fmt(ofs_other_prod_bbl)}</div>
+                    <div class="stat-value">{ofs_other_html}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
                 """,
@@ -6754,12 +7647,13 @@ if page == "Home":
     elif is_aggu:
         # AGGU: 5 cards - Production, Evacuation, Tankers Dispatched, Ullage, Pumpable
         c1, c2, c3, c4, c5 = st.columns(5)
+        aggu_prod_html = _value_with_delta(prod_bbl, prev_prod_bbl, "", "{:,.0f}")
 
         with c1:
             st.markdown(f"""
                 <div class="stat-card">
                     <div class="stat-label">Production</div>
-                    <div class="stat-value">{_fmt(prod_bbl)}</div>
+                    <div class="stat-value">{aggu_prod_html}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
             """, unsafe_allow_html=True)
@@ -6801,14 +7695,16 @@ if page == "Home":
             """, unsafe_allow_html=True)
 
     elif is_bfs:
-        # BENEKU (BFS): 5 cards — OKW Production, GPP Production, Evacuation, Ullage, Pumpable
+        # BENEKU (BFS): 5 cards - OKW Production, GPP Production, Evacuation, Ullage, Pumpable
         c1, c2, c3, c4, c5 = st.columns(5)
+        okw_prod_html = _value_with_delta(okw_prod_bbl, prev_okw_prod_bbl, "", "{:,.0f}")
+        gpp_prod_html = _value_with_delta(gpp_prod_bbl, prev_gpp_prod_bbl, "", "{:,.0f}")
 
         with c1:
             st.markdown(f"""
                 <div class="stat-card">
                     <div class="stat-label">OKW Production</div>
-                    <div class="stat-value">{_fmt(okw_prod_bbl)}</div>
+                    <div class="stat-value">{okw_prod_html}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
             """, unsafe_allow_html=True)
@@ -6817,7 +7713,7 @@ if page == "Home":
             st.markdown(f"""
                 <div class="stat-card">
                     <div class="stat-label">GPP Production</div>
-                    <div class="stat-value">{_fmt(gpp_prod_bbl)}</div>
+                    <div class="stat-value">{gpp_prod_html}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
             """, unsafe_allow_html=True)
@@ -6850,14 +7746,17 @@ if page == "Home":
             """, unsafe_allow_html=True)
 
     elif is_ndoni:
-        # Ndoni: 6 cards – Receipt Agu, Receipt OFS, Other Receipts, Evacuation, Ullage, Pumpable
+        # Ndoni: 6 cards - Receipt Agu, Receipt OFS, Other Receipts, Evacuation, Ullage, Pumpable
         c1, c2, c3, c4, c5, c6 = st.columns(6)
+        nd_receipt_agu_html = _value_with_delta(nd_receipt_agu_bbl, prev_nd_receipt_agu_bbl, "", "{:,.0f}")
+        nd_receipt_ofs_html = _value_with_delta(nd_receipt_ofs_bbl, prev_nd_receipt_ofs_bbl, "", "{:,.0f}")
+        nd_other_receipt_html = _value_with_delta(nd_other_rcpt_bbl, prev_nd_other_rcpt_bbl, "", "{:,.0f}")
 
         with c1:
             st.markdown(f"""
                 <div class="stat-card">
                     <div class="stat-label">Receipt from Agu</div>
-                    <div class="stat-value">{_fmt(nd_receipt_agu_bbl)}</div>
+                    <div class="stat-value">{nd_receipt_agu_html}</div>
                     <div style="color:#6c757d;font-size:0.78rem;">Tankers: {_fmt(nd_tankers_from_aggu)}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
@@ -6867,7 +7766,7 @@ if page == "Home":
             st.markdown(f"""
                 <div class="stat-card">
                     <div class="stat-label">Receipt from OFS</div>
-                    <div class="stat-value">{_fmt(nd_receipt_ofs_bbl)}</div>
+                    <div class="stat-value">{nd_receipt_ofs_html}</div>
                     <div style="color:#6c757d;font-size:0.78rem;">Tankers: {_fmt(nd_tankers_from_ofs)}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
@@ -6877,7 +7776,7 @@ if page == "Home":
             st.markdown(f"""
                 <div class="stat-card">
                     <div class="stat-label">Other Receipts</div>
-                    <div class="stat-value">{_fmt(nd_other_rcpt_bbl)}</div>
+                    <div class="stat-value">{nd_other_receipt_html}</div>
                     <div style="color:#6c757d;font-size:0.78rem;">Tankers: {_fmt(nd_other_tankers)}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
@@ -6910,15 +7809,30 @@ if page == "Home":
                 </div>
             """, unsafe_allow_html=True)
 
+        rd_html = _value_with_delta(river_draft_value, prev_river_draft_value, "m", "{:.2f}")
+        rain_html = _value_with_delta(rainfall_value, prev_rainfall_value, "cm", "{:.2f}")
+        label = river_display_date.strftime("%d-%b-%Y @ 06:00 hrs") if river_display_date else _selected_date.strftime("%d-%b-%Y")
+        st.markdown(
+            f"<div style='margin-top:0.75rem;font-size:1.05rem;font-weight:600;'>"
+            f"River Draft: {rd_html}<br/>Rainfall: {rain_html}<br/>"
+            f"<span style='color:#6c757d;font-size:0.9rem;'>Data for {label}</span></div>",
+            unsafe_allow_html=True,
+        )
+
     else:
         # Other locations: keep original 6 cards (Production, Evac, FSO, Ullage, Pumpable)
         c1, c2, c3, c4, c5, c6 = st.columns(6)
+        default_prod_html = (
+            _value_with_delta(prod_bbl, prev_prod_bbl, "", "{:,.0f}")
+            if is_utapate
+            else _fmt(prod_bbl)
+        )
 
         with c1:
             st.markdown(f"""
                 <div class="stat-card">
                     <div class="stat-label">Production</div>
-                    <div class="stat-value">{_fmt(prod_bbl)}</div>
+                    <div class="stat-value">{default_prod_html}</div>
                     <div style="color:#6c757d;font-size:0.8rem;">{_selected_date.strftime('%d-%b-%Y')}</div>
                 </div>
             """, unsafe_allow_html=True)
@@ -9583,7 +10497,7 @@ elif page == "Manage Users":
                     st.markdown("---")
                     st.markdown("#### User Management")
                     
-                    col1, col2, col3 = st.columns([0.33, 0.33, 0.34])
+                    col1, col2, col3, col4 = st.columns([0.25, 0.25, 0.25, 0.25])
                     
                     # ========== Column 1: Reset Password ==========
                     with col1:
@@ -9758,6 +10672,55 @@ elif page == "Manage Users":
                                     _st_safe_rerun()
                             except Exception as ex:
                                 st.error(f"Failed to update user: {ex}")
+
+                    # ========== Column 4: Reset 2FA ==========
+                    with col4:
+                        st.markdown("##### Reset 2FA")
+                        st.caption("Clear authenticator keys so the user can re-enroll.")
+
+                        reset_2fa_user = st.selectbox(
+                            "Select User",
+                            options=list(user_options.keys()),
+                            key="mgmt_reset_2fa_user",
+                        )
+
+                        if st.button("🔁 Reset 2FA", key="mgmt_reset_2fa_btn"):
+                            if not reset_2fa_user:
+                                st.error("Please select a user.")
+                            else:
+                                try:
+                                    with get_session() as s:
+                                        from models import User
+
+                                        user_id = user_options[reset_2fa_user]
+                                        target = (
+                                            s.query(User)
+                                            .filter(User.id == user_id)
+                                            .one_or_none()
+                                        )
+                                        if not target:
+                                            st.error("User not found.")
+                                        else:
+                                            target.totp_secret = None
+                                            target.totp_enabled = False
+                                            target.backup_codes = None
+                                            s.commit()
+                                            SecurityManager.log_audit(
+                                                s,
+                                                (st.session_state.get("auth_user") or {}).get(
+                                                    "username", "admin"
+                                                ),
+                                                "2FA_RESET",
+                                                resource_type="User",
+                                                resource_id=str(user_id),
+                                                details=f"Admin reset 2FA for {reset_2fa_user}",
+                                            )
+                                            st.success(
+                                                f"2FA has been reset for '{reset_2fa_user}'. "
+                                                "They will be prompted to set up 2FA again on next login."
+                                            )
+                                except Exception as ex:
+                                    st.error(f"Failed to reset 2FA: {ex}")
                     
                     # -------- PERMANENT DELETE --------
                     st.markdown("---")
@@ -11431,18 +12394,33 @@ elif page == "Tank Transactions":
                     except Exception as ex:
                         st.error(f"Failed to save record: {ex}")
 
+            records = load_gpp_production_records(active_location_id, limit=1000)
+            gpp_df = pd.DataFrame(records)
+            gpp_dates = gpp_df["Date"].tolist() if not gpp_df.empty else []
+            gpp_min_date, gpp_max_date = _derive_filter_bounds(gpp_dates)
+            gpp_from_default = _ensure_date_key_in_bounds(
+                "gpp_filter_from", gpp_min_date, gpp_max_date, gpp_min_date
+            )
+            gpp_to_default = _ensure_date_key_in_bounds(
+                "gpp_filter_to", gpp_min_date, gpp_max_date, gpp_max_date
+            )
+
             st.markdown("##### Live Filters")
             filter_cols = st.columns([0.2, 0.2, 0.25, 0.35])
             with filter_cols[0]:
                 filt_from = st.date_input(
                     "From date",
-                    value=today - timedelta(days=14),
+                    value=gpp_from_default,
+                    min_value=gpp_min_date,
+                    max_value=gpp_max_date,
                     key="gpp_filter_from",
                 )
             with filter_cols[1]:
                 filt_to = st.date_input(
                     "To date",
-                    value=today,
+                    value=gpp_to_default,
+                    min_value=gpp_min_date,
+                    max_value=gpp_max_date,
                     key="gpp_filter_to",
                 )
             with filter_cols[2]:
@@ -11458,8 +12436,6 @@ elif page == "Tank Transactions":
                     key="gpp_filter_search",
                 ).strip().lower()
 
-            records = load_gpp_production_records(active_location_id, limit=1000)
-            gpp_df = pd.DataFrame(records)
             if not gpp_df.empty:
                 gpp_df["Date"] = pd.to_datetime(gpp_df["Date"]).dt.date
                 gpp_df["Updated At"] = (
@@ -11602,6 +12578,9 @@ elif page == "Tank Transactions":
             draft_key = f"river_form_draft_{active_location_id}"
             rain_key = f"river_form_rain_{active_location_id}"
             edit_key = f"river_form_edit_{active_location_id}"
+            date_widget_key = f"{date_key}_widget"
+            draft_widget_key = f"{draft_key}_widget"
+            rain_widget_key = f"{rain_key}_widget"
 
             def _ensure_river_defaults():
                 st.session_state.setdefault(date_key, today)
@@ -11614,6 +12593,9 @@ elif page == "Tank Transactions":
                 st.session_state[date_key] = today
                 st.session_state[draft_key] = 0.0
                 st.session_state[rain_key] = 0.0
+                st.session_state.pop(date_widget_key, None)
+                st.session_state.pop(draft_widget_key, None)
+                st.session_state.pop(rain_widget_key, None)
 
             _ensure_river_defaults()
             is_editing_river = st.session_state.get(edit_key) is not None
@@ -11629,7 +12611,7 @@ elif page == "Tank Transactions":
                         value=st.session_state.get(date_key, today),
                         min_value=min_date,
                         max_value=max_date_val,
-                        key=date_key,
+                        key=date_widget_key,
                     )
                 with entry_cols[1]:
                     rd_draft_val = st.number_input(
@@ -11637,7 +12619,7 @@ elif page == "Tank Transactions":
                         min_value=0.0,
                         step=0.1,
                         value=float(st.session_state.get(draft_key, 0.0)),
-                        key=draft_key,
+                        key=draft_widget_key,
                     )
                 with entry_cols[2]:
                     rd_rain_val = st.number_input(
@@ -11645,12 +12627,9 @@ elif page == "Tank Transactions":
                         min_value=0.0,
                         step=0.1,
                         value=float(st.session_state.get(rain_key, 0.0)),
-                        key=rain_key,
+                        key=rain_widget_key,
                     )
 
-                st.session_state[date_key] = rd_date_val
-                st.session_state[draft_key] = rd_draft_val
-                st.session_state[rain_key] = rd_rain_val
                 action_cols = st.columns([0.2, 0.2, 0.6])
                 save_label = "Update Entry" if is_editing_river else "Save Entry"
                 save_clicked = action_cols[0].button(
@@ -11738,23 +12717,43 @@ elif page == "Tank Transactions":
                         except Exception as ex:
                             st.error(f"Failed to save entry: {ex}")
 
-            st.markdown("##### Live Filters")
-            filter_cols = st.columns(2)
-            river_filter_from = filter_cols[0].date_input(
-                "From date",
-                value=date.today() - timedelta(days=14),
-                key=f"river_filter_from_{active_location_id}",
-            )
-            river_filter_to = filter_cols[1].date_input(
-                "To date",
-                value=date.today(),
-                key=f"river_filter_to_{active_location_id}",
-            )
-
             river_records = load_river_draft_records(active_location_id, limit=1000)
             rd_df = pd.DataFrame(river_records)
             if not rd_df.empty:
                 rd_df["Date"] = pd.to_datetime(rd_df["Date"]).dt.date
+            rd_dates = rd_df["Date"].tolist() if not rd_df.empty else []
+            river_min_date, river_max_date = _derive_filter_bounds(rd_dates)
+            river_from_default = _ensure_date_key_in_bounds(
+                f"river_filter_from_{active_location_id}",
+                river_min_date,
+                river_max_date,
+                river_min_date,
+            )
+            river_to_default = _ensure_date_key_in_bounds(
+                f"river_filter_to_{active_location_id}",
+                river_min_date,
+                river_max_date,
+                river_max_date,
+            )
+
+            st.markdown("##### Live Filters")
+            filter_cols = st.columns(2)
+            river_filter_from = filter_cols[0].date_input(
+                "From date",
+                value=river_from_default,
+                min_value=river_min_date,
+                max_value=river_max_date,
+                key=f"river_filter_from_{active_location_id}",
+            )
+            river_filter_to = filter_cols[1].date_input(
+                "To date",
+                value=river_to_default,
+                min_value=river_min_date,
+                max_value=river_max_date,
+                key=f"river_filter_to_{active_location_id}",
+            )
+
+            if not rd_df.empty:
                 if river_filter_from:
                     rd_df = rd_df[rd_df["Date"] >= river_filter_from]
                 if river_filter_to:
@@ -11870,6 +12869,8 @@ elif page == "Tank Transactions":
             pw_date_key = f"pw_form_date_{active_location_id}"
             pw_value_key = f"pw_form_value_{active_location_id}"
             pw_edit_key = f"pw_form_edit_{active_location_id}"
+            pw_date_widget = f"{pw_date_key}_widget"
+            pw_value_widget = f"{pw_value_key}_widget"
 
             def _ensure_pw_defaults():
                 st.session_state.setdefault(pw_date_key, today)
@@ -11880,6 +12881,8 @@ elif page == "Tank Transactions":
                 st.session_state[pw_edit_key] = None
                 st.session_state[pw_date_key] = today
                 st.session_state[pw_value_key] = 0.0
+                st.session_state.pop(pw_date_widget, None)
+                st.session_state.pop(pw_value_widget, None)
 
             _ensure_pw_defaults()
             is_editing_pw = st.session_state.get(pw_edit_key) is not None
@@ -11895,7 +12898,7 @@ elif page == "Tank Transactions":
                         value=st.session_state.get(pw_date_key, today),
                         min_value=min_date,
                         max_value=max_date_val,
-                        key=pw_date_key,
+                        key=pw_date_widget,
                     )
                 with entry_cols[1]:
                     pw_value_val = st.number_input(
@@ -11903,11 +12906,9 @@ elif page == "Tank Transactions":
                         min_value=0.0,
                         step=1.0,
                         value=float(st.session_state.get(pw_value_key, 0.0)),
-                        key=pw_value_key,
+                        key=pw_value_widget,
                     )
 
-                st.session_state[pw_date_key] = pw_date_val
-                st.session_state[pw_value_key] = pw_value_val
                 action_cols = st.columns([0.2, 0.2, 0.6])
                 save_label = "Update Entry" if is_editing_pw else "Save Entry"
                 save_clicked = action_cols[0].button(
@@ -11993,23 +12994,43 @@ elif page == "Tank Transactions":
                         except Exception as ex:
                             st.error(f"Failed to save entry: {ex}")
 
-            st.markdown("##### Live Filters")
-            filter_cols = st.columns(2)
-            pw_filter_from = filter_cols[0].date_input(
-                "From date",
-                value=date.today() - timedelta(days=14),
-                key=f"pw_filter_from_{active_location_id}",
-            )
-            pw_filter_to = filter_cols[1].date_input(
-                "To date",
-                value=date.today(),
-                key=f"pw_filter_to_{active_location_id}",
-            )
-
             pw_records = load_produced_water_records(active_location_id, limit=1000)
             pw_df = pd.DataFrame(pw_records)
             if not pw_df.empty:
                 pw_df["Date"] = pd.to_datetime(pw_df["Date"]).dt.date
+            pw_dates = pw_df["Date"].tolist() if not pw_df.empty else []
+            pw_min_date, pw_max_date = _derive_filter_bounds(pw_dates)
+            pw_from_default = _ensure_date_key_in_bounds(
+                f"pw_filter_from_{active_location_id}",
+                pw_min_date,
+                pw_max_date,
+                pw_min_date,
+            )
+            pw_to_default = _ensure_date_key_in_bounds(
+                f"pw_filter_to_{active_location_id}",
+                pw_min_date,
+                pw_max_date,
+                pw_max_date,
+            )
+
+            st.markdown("##### Live Filters")
+            filter_cols = st.columns(2)
+            pw_filter_from = filter_cols[0].date_input(
+                "From date",
+                value=pw_from_default,
+                min_value=pw_min_date,
+                max_value=pw_max_date,
+                key=f"pw_filter_from_{active_location_id}",
+            )
+            pw_filter_to = filter_cols[1].date_input(
+                "To date",
+                value=pw_to_default,
+                min_value=pw_min_date,
+                max_value=pw_max_date,
+                key=f"pw_filter_to_{active_location_id}",
+            )
+
+            if not pw_df.empty:
                 if pw_filter_from:
                     pw_df = pw_df[pw_df["Date"] >= pw_filter_from]
                 if pw_filter_to:
@@ -12343,26 +13364,6 @@ elif page == "Tank Transactions":
                             except Exception as ex:
                                 st.error(f"Failed to save entry: {ex}")
 
-                st.markdown("##### Live Filters")
-                history_cols = st.columns([0.25, 0.25, 0.5])
-                with history_cols[0]:
-                    hist_from = st.date_input(
-                        "From",
-                        value=today - timedelta(days=14),
-                        key=f"tanker_filter_from_{active_location_id}",
-                    )
-                with history_cols[1]:
-                    hist_to = st.date_input(
-                        "To",
-                        value=today,
-                        key=f"tanker_filter_to_{active_location_id}",
-                    )
-                with history_cols[2]:
-                    search_note = st.text_input(
-                        "Search remarks",
-                        key=f"tanker_filter_search_{active_location_id}",
-                    ).strip().lower()
-
                 with get_session() as sess:
                     rows = (
                         sess.query(LocationTankerEntry)
@@ -12370,6 +13371,45 @@ elif page == "Tank Transactions":
                         .order_by(LocationTankerEntry.date.desc(), LocationTankerEntry.serial_no.desc())
                         .all()
                     )
+
+                tanker_dates = [r.date for r in rows if isinstance(r.date, date)]
+                tanker_min, tanker_max = _derive_filter_bounds(tanker_dates)
+                tanker_from_default = _ensure_date_key_in_bounds(
+                    f"tanker_filter_from_{active_location_id}",
+                    tanker_min,
+                    tanker_max,
+                    tanker_min,
+                )
+                tanker_to_default = _ensure_date_key_in_bounds(
+                    f"tanker_filter_to_{active_location_id}",
+                    tanker_min,
+                    tanker_max,
+                    tanker_max,
+                )
+
+                st.markdown("##### Live Filters")
+                history_cols = st.columns([0.25, 0.25, 0.5])
+                with history_cols[0]:
+                    hist_from = st.date_input(
+                        "From",
+                        value=tanker_from_default,
+                        min_value=tanker_min,
+                        max_value=tanker_max,
+                        key=f"tanker_filter_from_{active_location_id}",
+                    )
+                with history_cols[1]:
+                    hist_to = st.date_input(
+                        "To",
+                        value=tanker_to_default,
+                        min_value=tanker_min,
+                        max_value=tanker_max,
+                        key=f"tanker_filter_to_{active_location_id}",
+                    )
+                with history_cols[2]:
+                    search_note = st.text_input(
+                        "Search remarks",
+                        key=f"tanker_filter_search_{active_location_id}",
+                    ).strip().lower()
 
                 filtered_rows = []
                 for rec in rows:
@@ -15072,6 +16112,15 @@ elif page == "View Transactions":
 
         rows = [r for r in rows if not _is_condensate_tx(r)]
 
+        tx_dates = [r.date for r in rows if isinstance(r.date, date)]
+        tx_min_date, tx_max_date = _derive_filter_bounds(tx_dates)
+        tx_from_default = _ensure_date_key_in_bounds(
+            "vt_tk_date_from", tx_min_date, tx_max_date, tx_min_date
+        )
+        tx_to_default = _ensure_date_key_in_bounds(
+            "vt_tk_date_to", tx_min_date, tx_max_date, tx_max_date
+        )
+
         # -------- live filters (tank) --------
         with st.container(border=True):
             st.caption("Live filters")
@@ -15090,9 +16139,21 @@ elif page == "View Transactions":
                 ]
                 f_op = st.selectbox("Operation", op_options, index=0, key="vt_tk_f_op")
             with c4:
-                f_date_from = st.date_input("From date", value=date(2025, 1, 1), key="vt_tk_date_from")
+                f_date_from = st.date_input(
+                    "From date",
+                    value=tx_from_default,
+                    min_value=tx_min_date,
+                    max_value=tx_max_date,
+                    key="vt_tk_date_from",
+                )
             with c5:
-                f_date_to = st.date_input("To date", value=date.today(), key="vt_tk_date_to")
+                f_date_to = st.date_input(
+                    "To date",
+                    value=tx_to_default,
+                    min_value=tx_min_date,
+                    max_value=tx_max_date,
+                    key="vt_tk_date_to",
+                )
             with c6:
                 f_api_min = st.number_input("Obs API ≥", value=0.0, step=0.1, key="vt_tk_api_min")
         
@@ -15245,17 +16306,38 @@ elif page == "View Transactions":
             st.info("No condensate receipts captured yet.")
         else:
             cond_df = pd.DataFrame(cond_df_records)
+            if not cond_df.empty:
+                cond_df["Date"] = pd.to_datetime(cond_df["Date"]).dt.date
+            cond_dates = cond_df["Date"].tolist() if not cond_df.empty else []
+            cond_min_date, cond_max_date = _derive_filter_bounds(cond_dates)
+            cond_from_default = _ensure_date_key_in_bounds(
+                "vt_cond_from", cond_min_date, cond_max_date, cond_min_date
+            )
+            cond_to_default = _ensure_date_key_in_bounds(
+                "vt_cond_to", cond_min_date, cond_max_date, cond_max_date
+            )
 
             with st.container(border=True):
                 st.caption("Live filters")
                 c1, c2, c3 = st.columns([0.3, 0.35, 0.35])
                 with c1:
                     f_ticket = st.text_input("Ticket ID", key="vt_cond_ticket")
-                default_from = date.today() - timedelta(days=7)
                 with c2:
-                    f_date_from = st.date_input("From date", value=default_from, key="vt_cond_from")
+                    f_date_from = st.date_input(
+                        "From date",
+                        value=cond_from_default,
+                        min_value=cond_min_date,
+                        max_value=cond_max_date,
+                        key="vt_cond_from",
+                    )
                 with c3:
-                    f_date_to = st.date_input("To date", value=date.today(), key="vt_cond_to")
+                    f_date_to = st.date_input(
+                        "To date",
+                        value=cond_to_default,
+                        min_value=cond_min_date,
+                        max_value=cond_max_date,
+                        key="vt_cond_to",
+                    )
 
             fdf = cond_df.copy()
             if f_ticket:
@@ -15376,6 +16458,16 @@ elif page == "View Transactions":
             st.stop()
 
         vdf = pd.DataFrame(vdf_rows)
+        if not vdf.empty:
+            vdf["Date"] = pd.to_datetime(vdf["Date"]).dt.date
+        yade_dates = vdf["Date"].tolist() if not vdf.empty else []
+        yade_min_date, yade_max_date = _derive_filter_bounds(yade_dates)
+        yade_from_default = _ensure_date_key_in_bounds(
+            "vt_yd_from", yade_min_date, yade_max_date, yade_min_date
+        )
+        yade_to_default = _ensure_date_key_in_bounds(
+            "vt_yd_to", yade_min_date, yade_max_date, yade_max_date
+        )
 
         # -------- live filters --------
         with st.container(border=True):
@@ -15386,9 +16478,21 @@ elif page == "View Transactions":
             with y2:
                 f_voy = st.text_input("Voyage No", key="vt_yd_voy")
             with y3:
-                f_date_from = st.date_input("From date", value=date(2025, 1, 1), key="vt_yd_from")
+                f_date_from = st.date_input(
+                    "From date",
+                    value=yade_from_default,
+                    min_value=yade_min_date,
+                    max_value=yade_max_date,
+                    key="vt_yd_from",
+                )
             with y4:
-                f_date_to = st.date_input("To date", value=date.today(), key="vt_yd_to")
+                f_date_to = st.date_input(
+                    "To date",
+                    value=yade_to_default,
+                    min_value=yade_min_date,
+                    max_value=yade_max_date,
+                    key="vt_yd_to",
+                )
             
             dest_opts = ["(All)"] + sorted([x for x in vdf["Destination"].dropna().unique().tolist()])
             berth_opts = ["(All)"] + sorted([x for x in vdf["Loading Berth"].dropna().unique().tolist()])
@@ -16132,13 +17236,23 @@ elif page == "View Transactions":
                         with get_session() as s:
                             rec = (
                                 s.query(TankTransaction)
-                                .filter(TankTransaction.ticket_id == tid)
+                                .filter(
+                                    TankTransaction.ticket_id == tid,
+                                    TankTransaction.location_id == loc_id,
+                                )
                                 .first()
                             )
 
                             rec_id = rec.id if rec else None
                             rec_created_by = getattr(rec, "created_by", None) if rec else None
-                            otr_rows = s.query(OTRRecord).filter(OTRRecord.ticket_id == tid).all()
+                            otr_rows = (
+                                s.query(OTRRecord)
+                                .filter(
+                                    OTRRecord.ticket_id == tid,
+                                    OTRRecord.location_id == loc_id,
+                                )
+                                .all()
+                            )
                             deleted_otr = len(otr_rows)
                             otr_payload = {"otr_rows": [RecycleBinManager.snapshot_record(o) for o in otr_rows]}
 
@@ -16166,6 +17280,8 @@ elif page == "View Transactions":
                                         label=tid,
                                     )
                                     s.delete(otr)
+
+                            s.commit()
 
                         TaskManager.complete_tasks_for_resource(
                             "TankTransaction",
@@ -16699,8 +17815,9 @@ elif page == "OTR":
         "ITT - Receipt", "ITT - Dispatch", "Settling", "Draining"
     ])
 
-    # Determine earliest OTR entry date for default filter bounds
+    # Determine earliest/latest OTR entry dates for default filter bounds
     otr_first_date = None
+    otr_last_date = None
     with get_session() as s_first:
         first_entry = (
             s_first.query(OTRRecord.date)
@@ -16710,18 +17827,28 @@ elif page == "OTR":
         )
         if first_entry and first_entry[0]:
             otr_first_date = first_entry[0]
+        last_entry = (
+            s_first.query(OTRRecord.date)
+            .filter(OTRRecord.location_id == active_location_id)
+            .order_by(OTRRecord.date.desc())
+            .first()
+        )
+        if last_entry and last_entry[0]:
+            otr_last_date = last_entry[0]
     if otr_first_date is None:
         otr_first_date = date.today()
+    if otr_last_date is None:
+        otr_last_date = date.today()
+    otr_last_date = min(otr_last_date, date.today())
+    if otr_first_date > otr_last_date:
+        otr_first_date = otr_last_date
 
-    ss = st.session_state
-    if (
-        "otr_f_from" not in ss
-        or ss["otr_f_from"] < otr_first_date
-    ):
-        ss["otr_f_from"] = otr_first_date
-
-    if "otr_f_to" not in ss:
-        ss["otr_f_to"] = date.today()
+    otr_from_default = _ensure_date_key_in_bounds(
+        "otr_f_from", otr_first_date, otr_last_date, otr_first_date
+    )
+    otr_to_default = _ensure_date_key_in_bounds(
+        "otr_f_to", otr_first_date, otr_last_date, otr_last_date
+    )
 
     # --- Filters (with Tank dropdown as requested) ---
     with st.container(border=True):
@@ -16747,11 +17874,19 @@ elif page == "OTR":
         with c4:
             f_from = st.date_input(
                 "From date",
+                value=otr_from_default,
                 min_value=otr_first_date,
+                max_value=otr_last_date,
                 key="otr_f_from",
             )
         with c5:
-            f_to = st.date_input("To date", key="otr_f_to")
+            f_to = st.date_input(
+                "To date",
+                value=otr_to_default,
+                min_value=otr_first_date,
+                max_value=otr_last_date,
+                key="otr_f_to",
+            )
 
     # --- Load OTR from DB - FILTERED BY LOCATION ---
     with get_session() as s:
@@ -18417,11 +19552,12 @@ elif page == "Add Asset":
         return df
 
     # UPDATE TABS TO INCLUDE TANKER MASTER AND TANKER CALIBRATION
-    tab1, tab2, tab3, tab4 = st.tabs([
-        "Tank Master", 
-        "ASTM Table 11", 
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        "Tank Master",
+        "ASTM Table 11",
         "YADE Barges",
-        "Tanker Master & Calibration"  # NEW - Combined
+        "Tanker Master & Calibration",  # NEW - Combined
+        "Vessels",
     ])
 
     # ============================== TAB 1: Tank Master ==============================
@@ -19405,6 +20541,329 @@ elif page == "Add Asset":
         except Exception as ex:
             st.error(f"❌ Delete UI error (tankers): {ex}")
 
+# ============================== TAB 5: Vessel Assets ==============================
+    with tab5:
+        st.markdown("#### Vessel Assets")
+        st.caption("Add or edit vessel master records and assign them to locations.")
+
+        try:
+            from models import Vessel, Location, LocationVessel
+            with get_session() as s:
+                vessel_rows = s.query(Vessel).order_by(Vessel.name).all()
+                location_rows = s.query(Location).order_by(Location.name).all()
+                if vessel_rows:
+                    assignment_rows = (
+                        s.query(LocationVessel)
+                        .filter(LocationVessel.is_active == True)
+                        .filter(LocationVessel.vessel_id.in_([v.id for v in vessel_rows]))
+                        .all()
+                    )
+                else:
+                    assignment_rows = []
+        except Exception as ex:
+            vessel_rows = []
+            location_rows = []
+            assignment_rows = []
+            st.error(f"Failed to load vessel data: {ex}")
+
+        vessel_lookup = {v.id: v for v in vessel_rows}
+        location_labels = {
+            loc.id: f"{loc.name} ({loc.code})" if loc.code else loc.name for loc in location_rows
+        }
+
+        vessel_select_items = ["➕ Add New Vessel"] + [f"{v.name} (#{v.id})" for v in vessel_rows]
+        selected_label = st.selectbox(
+            "Select Vessel to Edit",
+            vessel_select_items,
+            key="asset_vessel_selector",
+        )
+        selected_vessel_id = 0
+        if selected_label != "➕ Add New Vessel":
+            for vessel in vessel_rows:
+                if f"{vessel.name} (#{vessel.id})" == selected_label:
+                    selected_vessel_id = vessel.id
+                    break
+
+        vessel_state_key = "asset_vessel_selected_id"
+        if vessel_state_key not in st.session_state:
+            st.session_state[vessel_state_key] = 0
+        if st.session_state[vessel_state_key] != selected_vessel_id:
+            st.session_state[vessel_state_key] = selected_vessel_id
+            if selected_vessel_id and selected_vessel_id in vessel_lookup:
+                vessel_obj = vessel_lookup[selected_vessel_id]
+                st.session_state["asset_vessel_name"] = vessel_obj.name
+                st.session_state["asset_vessel_code"] = vessel_obj.registration_no or ""
+                st.session_state["asset_vessel_capacity"] = vessel_obj.capacity_bbl or 0.0
+                default_loc = None
+                for link in assignment_rows:
+                    if link.vessel_id == selected_vessel_id and link.is_active:
+                        default_loc = link.location_id
+                        break
+                st.session_state["asset_vessel_location"] = default_loc
+            else:
+                st.session_state["asset_vessel_name"] = ""
+                st.session_state["asset_vessel_code"] = ""
+                st.session_state["asset_vessel_capacity"] = 0.0
+                st.session_state["asset_vessel_location"] = active_location_id
+
+        if st.session_state.pop("asset_vessel_reset_flag", False):
+            st.session_state[vessel_state_key] = 0
+            st.session_state["asset_vessel_name"] = ""
+            st.session_state["asset_vessel_code"] = ""
+            st.session_state["asset_vessel_capacity"] = 0.0
+            st.session_state["asset_vessel_location"] = None
+
+        with st.form("asset_vessel_form"):
+            col_a, col_b = st.columns(2)
+            with col_a:
+                vessel_name = st.text_input(
+                    "Vessel Name *",
+                    value=st.session_state.get("asset_vessel_name", ""),
+                    key="asset_vessel_name",
+                )
+            with col_b:
+                vessel_code = st.text_input(
+                    "Vessel ID / Registration *",
+                    value=st.session_state.get("asset_vessel_code", ""),
+                    key="asset_vessel_code",
+                )
+
+            col_c, col_d = st.columns(2)
+            with col_c:
+                vessel_capacity = st.number_input(
+                    "Capacity (bbl)",
+                    min_value=0.0,
+                    step=1.0,
+                    value=float(st.session_state.get("asset_vessel_capacity", 0.0) or 0.0),
+                    key="asset_vessel_capacity",
+                )
+            location_options = [None] + [loc.id for loc in location_rows]
+            loc_labels = {None: "-- Select Location --"}
+            loc_labels.update(location_labels)
+            with col_d:
+                assigned_location = st.selectbox(
+                    "Assign to Location (optional)",
+                    options=location_options,
+                    index=(
+                        location_options.index(st.session_state.get("asset_vessel_location"))
+                        if st.session_state.get("asset_vessel_location") in location_options
+                        else 0
+                    ),
+                    format_func=lambda opt: loc_labels.get(opt, "-- Select Location --"),
+                    key="asset_vessel_location",
+                )
+
+            action_cols = st.columns([0.3, 0.3, 0.4])
+            save_vessel = action_cols[0].form_submit_button("Save Vessel", type="primary")
+            reset_form = action_cols[1].form_submit_button("Reset", type="secondary")
+
+            if reset_form:
+                st.session_state["asset_vessel_reset_flag"] = True
+                _st_safe_rerun()
+
+            if save_vessel:
+                errors = []
+                clean_name = (vessel_name or "").strip()
+                clean_code = (vessel_code or "").strip()
+                if not clean_name:
+                    errors.append("Vessel name is required.")
+                if not clean_code:
+                    errors.append("Vessel ID / Registration is required.")
+                if errors:
+                    for err in errors:
+                        st.error(err)
+                else:
+                    try:
+                        with get_session() as s:
+                            if selected_vessel_id:
+                                vessel_obj = (
+                                    s.query(Vessel)
+                                    .filter(Vessel.id == selected_vessel_id)
+                                    .one_or_none()
+                                )
+                                if not vessel_obj:
+                                    st.error("Selected vessel no longer exists.")
+                                    st.stop()
+                                duplicate = (
+                                    s.query(Vessel)
+                                    .filter(Vessel.name == clean_name, Vessel.id != selected_vessel_id)
+                                    .first()
+                                )
+                                if duplicate:
+                                    st.error("Another vessel already uses that name.")
+                                    st.stop()
+                            else:
+                                duplicate = s.query(Vessel).filter(Vessel.name == clean_name).first()
+                                if duplicate:
+                                    st.error("A vessel with that name already exists. Select it above to edit.")
+                                    st.stop()
+                                vessel_obj = Vessel(name=clean_name)
+                                s.add(vessel_obj)
+                                s.flush()
+                                selected_vessel_id = vessel_obj.id
+
+                            vessel_obj.name = clean_name
+                            vessel_obj.registration_no = clean_code
+                            vessel_obj.capacity_bbl = float(vessel_capacity or 0.0)
+                            vessel_obj.status = "ACTIVE"
+                            s.flush()
+
+                            if assigned_location:
+                                existing_link = (
+                                    s.query(LocationVessel)
+                                    .filter(
+                                        LocationVessel.location_id == assigned_location,
+                                        LocationVessel.vessel_id == vessel_obj.id,
+                                    )
+                                    .one_or_none()
+                                )
+                                if existing_link:
+                                    existing_link.is_active = True
+                                else:
+                                    s.add(
+                                        LocationVessel(
+                                            location_id=assigned_location,
+                                            vessel_id=vessel_obj.id,
+                                            is_active=True,
+                                        )
+                                    )
+
+                            s.commit()
+                            st.success("Vessel saved successfully.")
+                            _st_safe_rerun()
+                    except IntegrityError as ex:
+                        st.error(f"Database error: {ex}")
+                    except Exception as ex:
+                        st.error(f"Failed to save vessel: {ex}")
+
+        if vessel_rows:
+            st.markdown("##### Existing Vessels")
+            assignment_map: Dict[int, List[str]] = {}
+            for link in assignment_rows:
+                assignment_map.setdefault(link.vessel_id, []).append(
+                    location_labels.get(link.location_id, f"Location #{link.location_id}")
+                )
+            vessel_data = []
+            for vessel in vessel_rows:
+                vessel_data.append(
+                    {
+                        "Vessel": vessel.name,
+                        "Vessel ID": vessel.registration_no or "-",
+                        "Capacity (bbl)": vessel.capacity_bbl or "-",
+                        "Assigned Locations": ", ".join(assignment_map.get(vessel.id, [])) or "-",
+                    }
+                )
+            st.dataframe(
+                pd.DataFrame(vessel_data),
+                use_container_width=True,
+                hide_index=True,
+            )
+            vessel_display_map = {v.id: f"{v.name} (#{v.id})" for v in vessel_rows}
+            location_option_ids = [None] + [loc.id for loc in location_rows]
+            formatted_locations = {None: "-- No Location --"}
+            formatted_locations.update(location_labels)
+
+            st.markdown("##### Transfer Existing Vessel")
+            with st.form("asset_vessel_transfer_form"):
+                transfer_vessel_id = st.selectbox(
+                    "Select vessel",
+                    options=list(vessel_display_map.keys()),
+                    format_func=lambda vid: vessel_display_map.get(vid, f"Vessel #{vid}"),
+                )
+                transfer_location_id = st.selectbox(
+                    "Assign to Location",
+                    options=location_option_ids,
+                    format_func=lambda opt: formatted_locations.get(opt, "-- No Location --"),
+                )
+                transfer_submit = st.form_submit_button("Update Assignment", type="primary")
+                if transfer_submit:
+                    try:
+                        with get_session() as s:
+                            vessel_obj = (
+                                s.query(Vessel)
+                                .filter(Vessel.id == transfer_vessel_id)
+                                .one_or_none()
+                            )
+                            if not vessel_obj:
+                                st.error("Selected vessel could not be found.")
+                            else:
+                                links = (
+                                    s.query(LocationVessel)
+                                    .filter(LocationVessel.vessel_id == vessel_obj.id)
+                                    .all()
+                                )
+                                row_map = {row.location_id: row for row in links}
+                                # deactivate all existing links
+                                for row in links:
+                                    row.is_active = False
+                                # activate or create selected assignment
+                                if transfer_location_id:
+                                    existing = row_map.get(transfer_location_id)
+                                    if existing:
+                                        existing.is_active = True
+                                    else:
+                                        s.add(
+                                            LocationVessel(
+                                                location_id=transfer_location_id,
+                                                vessel_id=vessel_obj.id,
+                                                is_active=True,
+                                            )
+                                        )
+                                s.commit()
+                                st.success("Vessel assignment updated.")
+                                import time as _t
+
+                                _t.sleep(1)
+                                _st_safe_rerun()
+                    except Exception as ex:
+                        st.error(f"Failed to update assignment: {ex}")
+
+            st.markdown("##### Delete Vessel")
+            with st.form("asset_vessel_delete_form"):
+                delete_vessel_id = st.selectbox(
+                    "Select vessel to delete",
+                    options=list(vessel_display_map.keys()),
+                    format_func=lambda vid: vessel_display_map.get(vid, f"Vessel #{vid}"),
+                )
+                confirm_text = st.text_input(
+                    "Type DELETE to confirm removal",
+                    value="",
+                )
+                delete_submit = st.form_submit_button("Delete Vessel", type="secondary")
+                if delete_submit:
+                    if confirm_text.strip().upper() != "DELETE":
+                        st.error("Please type DELETE to confirm.")
+                    else:
+                        try:
+                            with get_session() as s:
+                                vessel_obj = (
+                                    s.query(Vessel)
+                                    .filter(Vessel.id == delete_vessel_id)
+                                    .one_or_none()
+                                )
+                                if not vessel_obj:
+                                    st.error("Selected vessel does not exist.")
+                                else:
+                                    s.query(LocationVessel).filter(
+                                        LocationVessel.vessel_id == vessel_obj.id
+                                    ).delete(synchronize_session=False)
+                                    s.delete(vessel_obj)
+                                    s.commit()
+                                    st.success("Vessel deleted. Please re-add with updated details if needed.")
+                                    import time as _t
+
+                                    _t.sleep(1)
+                                    _st_safe_rerun()
+                        except IntegrityError as ex:
+                            st.error(
+                                "Unable to delete vessel because it is referenced by existing records. "
+                                "Please remove related transactions first."
+                            )
+                        except Exception as ex:
+                            st.error(f"Failed to delete vessel: {ex}")
+        else:
+            st.info("No vessels available yet. Add a vessel using the form above.")
+
 # ================== NEW PAGE: Location Settings (admin only) ==================
 elif page == "Location Settings":
     if st.session_state.get("auth_user", {}).get("role") != "admin":
@@ -19445,12 +20904,13 @@ elif page == "Location Settings":
         st.markdown("---")
         
         # Include page access tab for toggling visibility of pages by location
-        tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
             "🛢️ Tank Transactions",
             "🚢 YADE Transactions",
             "📊 OTR Settings",
             "🎨 UI Customization",
-            "🔓 Page Access"
+            "🔓 Page Access",
+            "🛥️ Vessel Assignments"
         ])
         
         # ========== TAB 1: Tank Transactions ==========
@@ -19892,9 +21352,77 @@ elif page == "Location Settings":
                         _st_safe_rerun()
                     except Exception as ex:
                         st.error(f"Failed to save: {ex}")
-        
+
+        # ========== TAB 6: Vessel Assignments ==========
+        with tab6:
+            st.markdown("#### Vessel Assignments for this Location")
+            try:
+                from models import Vessel, LocationVessel
+                with get_session() as s:
+                    vessels = s.query(Vessel).order_by(Vessel.name).all()
+                    existing_links = (
+                        s.query(LocationVessel)
+                        .filter(LocationVessel.location_id == location_id)
+                        .all()
+                    )
+            except Exception as ex:
+                vessels = []
+                existing_links = []
+                st.error(f"Failed to load vessels: {ex}")
+
+            if not vessels:
+                st.info("No vessels available. Add vessels from the Asset page first.")
+            else:
+                vessel_options = {v.id: v.name for v in vessels}
+                active_ids = [
+                    link.vessel_id for link in existing_links if link.is_active
+                ]
+                with st.form("location_vessel_assign_form"):
+                    selected_vessels = st.multiselect(
+                        "Select vessels to make available at this location",
+                        options=list(vessel_options.keys()),
+                        default=active_ids,
+                        format_func=lambda vid: vessel_options.get(vid, f"Vessel #{vid}"),
+                        help="Selected vessels appear in the OTR-Vessel dropdown for this location.",
+                    )
+                    save_assignments = st.form_submit_button(" Save Vessel Assignments", type="primary")
+                    if save_assignments:
+                        try:
+                            with get_session() as s:
+                                rows = (
+                                    s.query(LocationVessel)
+                                    .filter(LocationVessel.location_id == location_id)
+                                    .all()
+                                )
+                                row_map = {row.vessel_id: row for row in rows}
+                                selected_set = set(selected_vessels)
+
+                                for vessel_id in selected_set:
+                                    if vessel_id in row_map:
+                                        row_map[vessel_id].is_active = True
+                                    else:
+                                        s.add(
+                                            LocationVessel(
+                                                location_id=location_id,
+                                                vessel_id=vessel_id,
+                                                is_active=True,
+                                            )
+                                        )
+
+                                for vessel_id, row in row_map.items():
+                                    if vessel_id not in selected_set and row.is_active:
+                                        row.is_active = False
+
+                                s.commit()
+                            st.success("Vessel assignments updated.")
+                            import time as _t
+                            _t.sleep(1)
+                            _st_safe_rerun()
+                        except Exception as ex:
+                            st.error(f"Failed to update assignments: {ex}")
+
         st.markdown("---")
-        
+
         # ========== RESET TO DEFAULT ==========
         st.markdown("### ⚠️ Reset Configuration")
         
@@ -21930,24 +23458,17 @@ elif page == "OTR-Vessel":
                 LocationVessel.is_active == True,
                 Vessel.status == "ACTIVE"
             ).all()
-            
-            # If no vessels assigned, show all active vessels
+
             if not assigned_vessels_query:
-                assigned_vessels_query = s.query(Vessel).filter(Vessel.status == "ACTIVE").all()
-            
+                st.warning(" No vessels assigned to this location. Use Location Settings > Vessel Assignments.")
+                st.stop()
+
             custom_ids = {int(v_id) for v_id in preferred_vessel_ids if isinstance(v_id, int)}
             if custom_ids:
-                filtered = [v for v in assigned_vessels_query if v.id in custom_ids]
-                if filtered:
-                    assigned_vessels_query = filtered
-                else:
-                    extra = (
-                        s.query(Vessel)
-                        .filter(Vessel.id.in_(custom_ids))
-                        .all()
-                    )
-                    if extra:
-                        assigned_vessels_query = extra
+                assigned_vessels_query = [v for v in assigned_vessels_query if v.id in custom_ids]
+                if not assigned_vessels_query:
+                    st.warning(" No vessels match the location's preferred list. Update Location Settings to include assigned vessels.")
+                    st.stop()
             vessel_options = [(v.id, v.name) for v in assigned_vessels_query]
             vessel_dict = {v.id: v.name for v in assigned_vessels_query}
             
@@ -22777,7 +24298,7 @@ elif page == "Convoy Status":
             st.error("Active location not found.")
             st.stop()
         if _norm_loc_name(active_location.name) not in CONVOY_STATUS_ALLOWED_LOCATIONS:
-            st.error("Convoy Status is restricted to Agge, Lagos (HO), or administrators.")
+            st.error("Convoy Status is restricted to Agge, Utapate, Lagos (HO), or administrators.")
             st.stop()
 
     # Determine which location we are viewing
@@ -22810,14 +24331,26 @@ elif page == "Convoy Status":
 
     target_location_name = target_location.name or "Unknown"
     target_location_code = target_location.code or ""
+    target_location_norm = _norm_loc_name(target_location_name)
     st.success(f"Viewing Convoy Status for **{target_location_name} ({target_location_code})**")
+
+    is_agge = target_location_norm == "agge"
+    is_utapate = target_location_norm == "utapate"
+    show_yade_tab = not is_utapate
+
+    if is_agge:
+        active_vessel_names = ["MT TULJA TANVI"]
+    elif is_utapate:
+        active_vessel_names = ["MT TULJA KALYANI"]
+    else:
+        active_vessel_names = CONVOY_STATUS_SPECIAL_VESSEL_ORDER.copy()
 
     # Determine if Asemoku Jetty data should be shown
     asemoku_location_id = next(
         (loc.id for loc in all_locations if "asemoku" in _norm_loc_name(loc.name)), None
     )
     include_asemoku = (
-        asemoku_location_id is not None and _norm_loc_name(target_location_name) == "agge"
+        asemoku_location_id is not None and target_location_norm == "agge"
     )
     if include_asemoku:
         st.caption("YADE data from Asemoku Jetty is also available for the dropdown selections.")
@@ -22826,9 +24359,48 @@ elif page == "Convoy Status":
     if include_asemoku:
         source_location_ids.append(asemoku_location_id)
 
+    location_by_norm = {_norm_loc_name(loc.name): loc for loc in all_locations}
+    location_by_code_norm = {
+        _norm_loc_name(loc.code): loc for loc in all_locations if getattr(loc, "code", None)
+    }
+
+    def _extend_loc_mapping(store: Dict[str, Location]) -> None:
+        additions = {}
+        for key, loc in list(store.items()):
+            sanitized = key.replace(" ", "").replace("-", "")
+            if sanitized and sanitized not in store:
+                additions[sanitized] = loc
+        store.update(additions)
+
+    _extend_loc_mapping(location_by_norm)
+    _extend_loc_mapping(location_by_code_norm)
+    special_vessel_locations: Dict[str, Dict[str, Any]] = {}
+    for vessel_name, loc_norms in CONVOY_STATUS_SPECIAL_VESSEL_LOCATIONS.items():
+        loc_obj = None
+        for candidate in loc_norms:
+            candidate_norm = candidate.strip().lower()
+            alt_norm = candidate_norm.replace(" ", "").replace("-", "")
+            loc_obj = (
+                location_by_norm.get(candidate_norm)
+                or location_by_norm.get(alt_norm)
+                or location_by_code_norm.get(candidate_norm)
+                or location_by_code_norm.get(alt_norm)
+            )
+            if loc_obj:
+                break
+        if loc_obj:
+            special_vessel_locations[vessel_name.upper()] = {
+                "location_id": loc_obj.id,
+                "location_code": loc_obj.code or "",
+                "vessel_name": vessel_name,
+            }
+
     with get_session() as s:
         yade_barges = s.query(YadeBarge).order_by(YadeBarge.name).all()
-        vessel_rows = s.query(Vessel).filter(Vessel.name.in_(CONVOY_STATUS_VESSEL_NAMES)).all()
+        if active_vessel_names:
+            vessel_rows = s.query(Vessel).filter(Vessel.name.in_(active_vessel_names)).all()
+        else:
+            vessel_rows = []
     vessel_id_map = {(_norm_txt(v.name)).upper(): v.id for v in vessel_rows}
 
     def _load_yade_dropdown_data(target_date: date, loc_ids: List[int]):
@@ -22912,17 +24484,19 @@ elif page == "Convoy Status":
             convoy_map[k] = sorted(convoy_map[k])
         return convoy_map, stock_map
 
-    def _load_vessel_dropdown_data(target_date: date, loc_id: int):
+    def _load_vessel_dropdown_data(
+        target_date: date, loc_id: int, special_location_map: Dict[str, Dict[str, Any]]
+    ):
         shuttle_map: Dict[str, List[str]] = defaultdict(list)
         stock_map: Dict[tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
-        fso_stock: List[Dict[str, Any]] = []
+        special_stock_map: Dict[str, Dict[str, Any]] = {}
         seen_shuttles: Dict[str, set] = defaultdict(set)
 
         def _fmt_time(val) -> str:
             if not val:
-                return ""
+                return ''
             try:
-                return val.strftime("%H:%M")
+                return val.strftime('%H:%M')
             except AttributeError:
                 return str(val)
 
@@ -22944,20 +24518,6 @@ elif page == "Convoy Status":
                 .limit(1000)
             )
             otr_rows = query.all()
-            fso_rows = (
-                s.query(
-                    FSOOperation.closing_stock,
-                    FSOOperation.time,
-                    FSOOperation.fso_vessel,
-                    FSOOperation.operation,
-                )
-                .filter(
-                    FSOOperation.location_id == loc_id,
-                    FSOOperation.vessel_name == "MT TULJA TANVI",
-                    FSOOperation.date == target_date,
-                )
-                .all()
-            )
 
         for vessel_name, shuttle_no, closing_stock, tx_time, tx_date in otr_rows:
             vessel_name = _norm_txt(vessel_name)
@@ -22968,39 +24528,43 @@ elif page == "Convoy Status":
                     seen.add(shuttle_no)
                     shuttle_map[vessel_name].append(shuttle_no)
             if vessel_name and closing_stock is not None:
-                label_parts = [f"{float(closing_stock):,.2f} bbls"]
+                label_parts = [f'{float(closing_stock):,.2f} bbls']
                 time_label = _fmt_time(tx_time)
                 if time_label:
-                    label_parts.append(f"@ {time_label}")
+                    label_parts.append(f'@ {time_label}')
                 if tx_date:
                     try:
                         label_parts.append(f"on {tx_date.strftime('%d-%b-%Y')}")
                     except AttributeError:
-                        label_parts.append(f"on {tx_date}")
+                        label_parts.append(f'on {tx_date}')
                 if shuttle_no:
-                    label_parts.append(f"• {shuttle_no}")
-                label = " ".join(label_parts)
-                stock_map[(vessel_name, shuttle_no or "")].append(
-                    {"label": label, "value": float(closing_stock)}
+                    label_parts.append(f' {shuttle_no}')
+                label = ' '.join(label_parts)
+                stock_map[(vessel_name, shuttle_no or '')].append(
+                    {'label': label, 'value': float(closing_stock)}
                 )
 
         for vessel_name in shuttle_map:
             shuttle_map[vessel_name] = sorted(shuttle_map[vessel_name])
 
-        for closing_stock, tx_time, fso_vessel, op in fso_rows:
-            if closing_stock is None:
-                continue
-            label_parts = [f"{float(closing_stock):,.2f} bbls"]
-            time_label = _fmt_time(tx_time)
-            if time_label:
-                label_parts.append(f"@ {time_label}")
-            if fso_vessel:
-                label_parts.append(f"• {fso_vessel}")
-            if op:
-                label_parts.append(f"({op})")
-            fso_stock.append({"label": " ".join(label_parts), "value": float(closing_stock)})
+        for vessel_key, loc_info in special_location_map.items():
+            display_value, numeric_value = _convoy_fetch_mb_closing_value(
+                target_date, loc_info.get("location_code")
+            )
+            if numeric_value is None:
+                numeric_value = _convoy_fallback_closing_from_ops(
+                    target_date, loc_info.get("location_id"), loc_info.get("vessel_name")
+                )
+                if numeric_value is not None and not display_value:
+                    display_value = f"{numeric_value:,.2f}"
+            special_stock_map[vessel_key] = {
+                "label": display_value,
+                "value": numeric_value,
+            }
 
-        return shuttle_map, stock_map, fso_stock
+        return shuttle_map, stock_map, special_stock_map
+
+
 
     def _load_saved_yade_records(loc_id: int, target_date: date):
         with get_session() as s:
@@ -23117,230 +24681,252 @@ elif page == "Convoy Status":
             metadata={"date": entry_date.isoformat(), "kind": kind},
         )
 
-    tabs = st.tabs(["Yade", "Vessel", "Saved Entries"])
+    tab_specs: List[Tuple[str, str]] = []
+    if show_yade_tab:
+        tab_specs.append(("Yade", "yade"))
+    tab_specs.append(("Vessel", "vessel"))
+    tab_specs.append(("Saved Entries", "saved"))
+    tabs = st.tabs([label for label, _ in tab_specs])
+    tab_indices = {kind: idx for idx, (_, kind) in enumerate(tab_specs)}
 
-    # ---------------------- YADE TAB ----------------------
-    with tabs[0]:
-        if "convoy_status_yade_date" not in st.session_state:
-            st.session_state["convoy_status_yade_date"] = date.today()
-        yade_date = st.date_input("Select Date", key="convoy_status_yade_date")
-        convoy_map, yade_stock_map = _load_yade_dropdown_data(yade_date, source_location_ids)
-        saved_yade_records = _load_saved_yade_records(target_location_id, yade_date)
+    if show_yade_tab:
+        # ---------------------- YADE TAB ----------------------
+        with tabs[tab_indices['yade']]:
+            if 'convoy_status_yade_date' not in st.session_state:
+                st.session_state['convoy_status_yade_date'] = date.today()
+            yade_date = st.date_input('Select Date', key='convoy_status_yade_date')
+            convoy_map, yade_stock_map = _load_yade_dropdown_data(yade_date, source_location_ids)
+            saved_yade_records = _load_saved_yade_records(target_location_id, yade_date)
 
-        st.markdown("#### Yade Convoy Tracker")
-        header_cols = st.columns([2.2, 2, 2, 2])
-        header_cols[0].markdown("**YADE No**")
-        header_cols[1].markdown("**Convoy**")
-        header_cols[2].markdown("**Stock (After Loading NSV)**")
-        header_cols[3].markdown("**Status**")
+            st.markdown('#### Yade Convoy Tracker')
+            header_cols = st.columns([2.2, 2, 2, 2])
+            header_cols[0].markdown('**YADE No**')
+            header_cols[1].markdown('**Convoy**')
+            header_cols[2].markdown('**Stock (After Loading NSV)**')
+            header_cols[3].markdown('**Status**')
 
-        for yade in yade_barges:
-            row_cols = st.columns([2.2, 2, 2, 2])
-            row_cols[0].markdown(f"**{yade.name}**")
-            yade_name_norm = _norm_txt(yade.name)
-            saved_record = saved_yade_records.get(yade.id)
+            for yade in yade_barges:
+                row_cols = st.columns([2.2, 2, 2, 2])
+                row_cols[0].markdown(f"**{yade.name}**")
+                yade_name_norm = _norm_txt(yade.name)
+                saved_record = saved_yade_records.get(yade.id)
 
-            convoy_options = ["N/A"] + convoy_map.get(yade_name_norm, [])
-            if saved_record and saved_record.convoy_no and saved_record.convoy_no not in convoy_options:
-                convoy_options.append(saved_record.convoy_no)
-            convoy_key = f"convoy_status_yade_{yade_date.isoformat()}_{yade.id}_convoy"
-            if (
-                convoy_key not in st.session_state
-                or st.session_state[convoy_key] not in convoy_options
-            ):
-                st.session_state[convoy_key] = saved_record.convoy_no if saved_record and saved_record.convoy_no else "N/A"
-            selected_convoy = row_cols[1].selectbox(
-                "Convoy",
-                options=convoy_options,
-                key=convoy_key,
-                label_visibility="collapsed",
-            )
-
-            stock_candidates = yade_stock_map.get((yade_name_norm, selected_convoy), [])
-            stock_labels = ["N/A"] + [opt["label"] for opt in stock_candidates]
-            if saved_record and saved_record.stock_display and saved_record.stock_display not in stock_labels:
-                stock_labels.append(saved_record.stock_display)
-            stock_key = f"convoy_status_yade_{yade_date.isoformat()}_{yade.id}_stock"
-            current_stock = st.session_state.get(stock_key)
-            if current_stock not in stock_labels:
-                st.session_state[stock_key] = (
-                    saved_record.stock_display if saved_record and saved_record.stock_display else "N/A"
+                convoy_options = ['N/A'] + convoy_map.get(yade_name_norm, [])
+                if saved_record and saved_record.convoy_no and saved_record.convoy_no not in convoy_options:
+                    convoy_options.append(saved_record.convoy_no)
+                convoy_key = f"convoy_status_yade_{yade_date.isoformat()}_{yade.id}_convoy"
+                if (
+                    convoy_key not in st.session_state
+                    or st.session_state[convoy_key] not in convoy_options
+                ):
+                    st.session_state[convoy_key] = (
+                        saved_record.convoy_no if saved_record and saved_record.convoy_no else 'N/A'
+                    )
+                selected_convoy = row_cols[1].selectbox(
+                    'Convoy',
+                    options=convoy_options,
+                    key=convoy_key,
+                    label_visibility='collapsed',
                 )
-            selected_stock = row_cols[2].selectbox(
-                "Stock",
-                options=stock_labels,
-                key=stock_key,
-                label_visibility="collapsed",
-            )
 
-            status_options = ["Select status"] + CONVOY_STATUS_YADE_STATUS_OPTIONS
-            if saved_record and saved_record.status and saved_record.status not in status_options:
-                status_options.append(saved_record.status)
-            status_key = f"convoy_status_yade_{yade_date.isoformat()}_{yade.id}_status"
-            current_status = st.session_state.get(status_key)
-            if current_status not in status_options:
-                st.session_state[status_key] = saved_record.status if saved_record else "Select status"
-            row_cols[3].selectbox(
-                "Status",
-                options=status_options,
-                key=status_key,
-                label_visibility="collapsed",
-            )
-
-        save_key = f"convoy_status_yade_save_{target_location_id}"
-        if st.button("💾 Save YADE Status", key=save_key, use_container_width=True):
-            try:
-                with get_session() as s:
-                    existing_rows = (
-                        s.query(ConvoyStatusYade)
-                        .filter(
-                            ConvoyStatusYade.location_id == target_location_id,
-                            ConvoyStatusYade.date == yade_date,
-                        )
-                        .all()
+                stock_candidates = yade_stock_map.get((yade_name_norm, selected_convoy), [])
+                stock_labels = ['N/A'] + [opt['label'] for opt in stock_candidates]
+                if saved_record and saved_record.stock_display and saved_record.stock_display not in stock_labels:
+                    stock_labels.append(saved_record.stock_display)
+                stock_key = f"convoy_status_yade_{yade_date.isoformat()}_{yade.id}_stock"
+                current_stock = st.session_state.get(stock_key)
+                if current_stock not in stock_labels:
+                    st.session_state[stock_key] = (
+                        saved_record.stock_display if saved_record and saved_record.stock_display else 'N/A'
                     )
-                    existing = {row.yade_barge_id: row for row in existing_rows}
-                    changes = 0
-                    for yade in yade_barges:
-                        yade_name_norm = _norm_txt(yade.name)
-                        convoy_key = f"convoy_status_yade_{yade_date.isoformat()}_{yade.id}_convoy"
-                        stock_key = f"convoy_status_yade_{yade_date.isoformat()}_{yade.id}_stock"
-                        status_key = f"convoy_status_yade_{yade_date.isoformat()}_{yade.id}_status"
-                        selected_status = st.session_state.get(status_key)
-                        record = existing.get(yade.id)
-                        if not selected_status or selected_status == "Select status":
-                            if record:
-                                _archive_record_for_delete(
-                                    s,
-                                    record,
-                                    "ConvoyStatusYade",
-                                    reason=f"Removed YADE convoy snapshot for {yade_date} - {yade.name}.",
-                                    label=f"{yade_date}:{yade.name}",
-                                )
-                                changes += 1
-                            continue
-                        selected_convoy = st.session_state.get(convoy_key) or "N/A"
-                        selected_stock = st.session_state.get(stock_key) or "N/A"
-                        stock_candidates = yade_stock_map.get((yade_name_norm, selected_convoy), [])
-                        stock_value = None
-                        if selected_stock != "N/A":
-                            for opt in stock_candidates:
-                                if opt["label"] == selected_stock:
-                                    stock_value = opt["value"]
-                                    break
-                            if stock_value is None and record and record.stock_display == selected_stock:
-                                stock_value = record.stock_value_bbl
-                        if not record:
-                            record = ConvoyStatusYade(
-                                location_id=target_location_id,
-                                date=yade_date,
-                                yade_barge_id=yade.id,
-                                created_by=user.get("username", "unknown"),
+                selected_stock = row_cols[2].selectbox(
+                    'Stock',
+                    options=stock_labels,
+                    key=stock_key,
+                    label_visibility='collapsed',
+                )
+
+                status_options = ['Select status'] + CONVOY_STATUS_YADE_STATUS_OPTIONS
+                if saved_record and saved_record.status and saved_record.status not in status_options:
+                    status_options.append(saved_record.status)
+                status_key = f"convoy_status_yade_{yade_date.isoformat()}_{yade.id}_status"
+                current_status = st.session_state.get(status_key)
+                if current_status not in status_options:
+                    st.session_state[status_key] = saved_record.status if saved_record else 'Select status'
+                row_cols[3].selectbox(
+                    'Status',
+                    options=status_options,
+                    key=status_key,
+                    label_visibility='collapsed',
+                )
+
+            save_key = f"convoy_status_yade_save_{target_location_id}"
+            if st.button(' Save YADE Status', key=save_key, use_container_width=True):
+                try:
+                    with get_session() as s:
+                        existing_rows = (
+                            s.query(ConvoyStatusYade)
+                            .filter(
+                                ConvoyStatusYade.location_id == target_location_id,
+                                ConvoyStatusYade.date == yade_date,
                             )
-                            s.add(record)
-                        record.convoy_no = None if selected_convoy == "N/A" else selected_convoy
-                        record.stock_display = None if selected_stock == "N/A" else selected_stock
-                        record.stock_value_bbl = stock_value
-                        record.status = selected_status
-                        record.updated_by = user.get("username")
-                        changes += 1
+                            .all()
+                        )
+                        existing = {row.yade_barge_id: row for row in existing_rows}
+                        changes = 0
+                        for yade in yade_barges:
+                            yade_name_norm = _norm_txt(yade.name)
+                            convoy_key = f"convoy_status_yade_{yade_date.isoformat()}_{yade.id}_convoy"
+                            stock_key = f"convoy_status_yade_{yade_date.isoformat()}_{yade.id}_stock"
+                            status_key = f"convoy_status_yade_{yade_date.isoformat()}_{yade.id}_status"
+                            selected_convoy = st.session_state.get(convoy_key, 'N/A')
+                            selected_stock = st.session_state.get(stock_key, 'N/A')
+                            selected_status = st.session_state.get(status_key, 'Select status')
+                            if selected_status == 'Select status':
+                                continue
+                            selected_stock_value = None
+                            for opt in yade_stock_map.get((yade_name_norm, selected_convoy), []):
+                                if opt['label'] == selected_stock:
+                                    selected_stock_value = opt['value']
+                                    break
+                            record = existing.get(yade.id)
+                            if not record:
+                                record = ConvoyStatusYade(
+                                    location_id=target_location_id,
+                                    date=yade_date,
+                                    yade_barge_id=yade.id,
+                                    created_by=user.get('username', 'unknown'),
+                                )
+                                s.add(record)
+                            record.convoy_no = None if selected_convoy == 'N/A' else selected_convoy
+                            record.stock_display = None if selected_stock == 'N/A' else selected_stock
+                            record.stock_value_bbl = selected_stock_value
+                            record.status = selected_status
+                            record.updated_by = user.get('username')
+                            changes += 1
+                        if changes:
+                            s.commit()
+                        else:
+                            s.rollback()
                     if changes:
-                        s.commit()
-                    else:
-                        s.rollback()
-                if changes:
-                    SecurityManager.log_audit(
-                        None,
-                        user["username"],
-                        "UPDATE",
-                        resource_type="ConvoyStatusYade",
-                        resource_id=f"{target_location_id}:{yade_date.isoformat()}",
-                        location_id=target_location_id,
-                        details=f"Saved {changes} YADE convoy rows for {yade_date}",
-                        user_id=user.get("id"),
-                    )
-                st.success("YADE convoy status saved.")
-                import time as _t
-                _t.sleep(1)
-                _st_safe_rerun()
-            except Exception as ex:
-                st.error(f"Failed to save YADE status: {ex}")
+                        SecurityManager.log_audit(
+                            None,
+                            user['username'],
+                            'UPDATE',
+                            resource_type='ConvoyStatusYade',
+                            resource_id=f"{target_location_id}:{yade_date.isoformat()}",
+                            location_id=target_location_id,
+                            details=f"Saved {changes} YADE convoy rows for {yade_date}",
+                            user_id=user.get('id'),
+                        )
+                    st.success('YADE convoy status saved.')
+                    import time as _t
+                    _t.sleep(1)
+                    _st_safe_rerun()
+                except Exception as ex:
+                    st.error(f'Failed to save YADE status: {ex}')
 
     # ---------------------- VESSEL TAB ----------------------
-    with tabs[1]:
-        if "convoy_status_vessel_date" not in st.session_state:
-            st.session_state["convoy_status_vessel_date"] = date.today()
-        vessel_date = st.date_input("Select Date", key="convoy_status_vessel_date")
-        shuttle_map, vessel_stock_map, tulja_stock = _load_vessel_dropdown_data(
-            vessel_date, target_location_id
+    with tabs[tab_indices['vessel']]:
+        if 'convoy_status_vessel_date' not in st.session_state:
+            st.session_state['convoy_status_vessel_date'] = date.today()
+        vessel_date = st.date_input('Select Date', key='convoy_status_vessel_date')
+        shuttle_map, vessel_stock_map, special_stock_map = _load_vessel_dropdown_data(
+            vessel_date, target_location_id, special_vessel_locations
         )
         saved_vessel_records = _load_saved_vessel_records(target_location_id, vessel_date)
 
-        st.markdown("#### Vessel Convoy Tracker")
+        st.markdown('#### Vessel Convoy Tracker')
         header_cols = st.columns([2.2, 2, 2, 2])
-        header_cols[0].markdown("**Vessel Name**")
-        header_cols[1].markdown("**Shuttle No**")
-        header_cols[2].markdown("**Stock (Closing)**")
-        header_cols[3].markdown("**Status**")
+        header_cols[0].markdown('**Vessel Name**')
+        header_cols[1].markdown('**Shuttle No**')
+        header_cols[2].markdown('**Stock (Closing)**')
+        header_cols[3].markdown('**Status**')
 
-        for vessel_name in CONVOY_STATUS_VESSEL_NAMES:
+        special_display_snapshot: Dict[str, Dict[str, Any]] = {}
+
+        for vessel_name in active_vessel_names:
             row_cols = st.columns([2.2, 2, 2, 2])
             row_cols[0].markdown(f"**{vessel_name}**")
             vessel_key = vessel_name.upper()
             saved_record = saved_vessel_records.get(vessel_key)
+            is_special = vessel_name in CONVOY_STATUS_SPECIAL_VESSELS
 
-            shuttle_options = ["N/A"] + shuttle_map.get(vessel_name, [])
-            if saved_record and saved_record.shuttle_no and saved_record.shuttle_no not in shuttle_options:
-                shuttle_options.append(saved_record.shuttle_no)
-            shuttle_key = f"convoy_status_vessel_{vessel_date.isoformat()}_{vessel_key}_shuttle"
-            if (
-                shuttle_key not in st.session_state
-                or st.session_state[shuttle_key] not in shuttle_options
-            ):
-                st.session_state[shuttle_key] = (
-                    saved_record.shuttle_no if saved_record and saved_record.shuttle_no else "N/A"
-                )
-            selected_shuttle = row_cols[1].selectbox(
-                "Shuttle",
-                options=shuttle_options,
-                key=shuttle_key,
-                label_visibility="collapsed",
-            )
-
-            if vessel_name.upper() == "MT TULJA TANVI":
-                stock_candidates = tulja_stock
+            if is_special:
+                row_cols[1].markdown('_N/A_')
+                stock_info = special_stock_map.get(vessel_key, {})
+                display_label = stock_info.get('label')
+                numeric_val = stock_info.get('value')
+                if display_label:
+                    row_cols[2].markdown(f"**{display_label}**")
+                elif numeric_val is not None:
+                    display_label = f"{numeric_val:,.2f}"
+                    row_cols[2].markdown(f"**{display_label}**")
+                else:
+                    display_label = None
+                    row_cols[2].markdown('_No closing stock for selected date_')
+                special_display_snapshot[vessel_key] = {
+                    'label': display_label,
+                    'value': numeric_val,
+                }
             else:
-                stock_candidates = vessel_stock_map.get((vessel_name, selected_shuttle or ""), [])
-            stock_labels = ["N/A"] + [opt["label"] for opt in stock_candidates]
-            if saved_record and saved_record.stock_display and saved_record.stock_display not in stock_labels:
-                stock_labels.append(saved_record.stock_display)
-            stock_key = f"convoy_status_vessel_{vessel_date.isoformat()}_{vessel_key}_stock"
-            if stock_key not in st.session_state or st.session_state[stock_key] not in stock_labels:
-                st.session_state[stock_key] = (
-                    saved_record.stock_display if saved_record and saved_record.stock_display else "N/A"
+                shuttle_options = ['N/A'] + shuttle_map.get(vessel_name, [])
+                if (
+                    saved_record
+                    and saved_record.shuttle_no
+                    and saved_record.shuttle_no not in shuttle_options
+                ):
+                    shuttle_options.append(saved_record.shuttle_no)
+                shuttle_key = f"convoy_status_vessel_{vessel_date.isoformat()}_{vessel_key}_shuttle"
+                if (
+                    shuttle_key not in st.session_state
+                    or st.session_state[shuttle_key] not in shuttle_options
+                ):
+                    st.session_state[shuttle_key] = (
+                        saved_record.shuttle_no if saved_record and saved_record.shuttle_no else 'N/A'
+                    )
+                selected_shuttle = row_cols[1].selectbox(
+                    'Shuttle',
+                    options=shuttle_options,
+                    key=shuttle_key,
+                    label_visibility='collapsed',
                 )
-            selected_stock = row_cols[2].selectbox(
-                "Stock",
-                options=stock_labels,
-                key=stock_key,
-                label_visibility="collapsed",
-            )
 
-            status_options = ["Select status"] + CONVOY_STATUS_VESSEL_STATUS_OPTIONS
+                stock_candidates = vessel_stock_map.get((vessel_name, selected_shuttle or ''), [])
+                stock_labels = ['N/A'] + [opt['label'] for opt in stock_candidates]
+                if (
+                    saved_record
+                    and saved_record.stock_display
+                    and saved_record.stock_display not in stock_labels
+                ):
+                    stock_labels.append(saved_record.stock_display)
+                stock_key = f"convoy_status_vessel_{vessel_date.isoformat()}_{vessel_key}_stock"
+                if stock_key not in st.session_state or st.session_state[stock_key] not in stock_labels:
+                    st.session_state[stock_key] = (
+                        saved_record.stock_display if saved_record and saved_record.stock_display else 'N/A'
+                    )
+                row_cols[2].selectbox(
+                    'Stock',
+                    options=stock_labels,
+                    key=stock_key,
+                    label_visibility='collapsed',
+                )
+
+            status_options = ['Select status'] + CONVOY_STATUS_VESSEL_STATUS_OPTIONS
             if saved_record and saved_record.status and saved_record.status not in status_options:
                 status_options.append(saved_record.status)
             status_key = f"convoy_status_vessel_{vessel_date.isoformat()}_{vessel_key}_status"
             if status_key not in st.session_state or st.session_state[status_key] not in status_options:
-                st.session_state[status_key] = saved_record.status if saved_record else "Select status"
+                st.session_state[status_key] = saved_record.status if saved_record else 'Select status'
             row_cols[3].selectbox(
-                "Status",
+                'Status',
                 options=status_options,
                 key=status_key,
-                label_visibility="collapsed",
+                label_visibility='collapsed',
             )
 
         vessel_save_key = f"convoy_status_vessel_save_{target_location_id}"
-        if st.button("💾 Save Vessel Status", key=vessel_save_key, use_container_width=True):
+        if st.button(' Save Vessel Status', key=vessel_save_key, use_container_width=True):
             try:
                 with get_session() as s:
                     existing_rows = (
@@ -23351,56 +24937,51 @@ elif page == "Convoy Status":
                         )
                         .all()
                     )
-                    existing = {(row.vessel_name or "").upper(): row for row in existing_rows}
+                    existing = {(row.vessel_name or '').upper(): row for row in existing_rows}
                     changes = 0
-                    for vessel_name in CONVOY_STATUS_VESSEL_NAMES:
+                    for vessel_name in active_vessel_names:
                         vessel_key = vessel_name.upper()
-                        shuttle_key = f"convoy_status_vessel_{vessel_date.isoformat()}_{vessel_key}_shuttle"
-                        stock_key = f"convoy_status_vessel_{vessel_date.isoformat()}_{vessel_key}_stock"
                         status_key = f"convoy_status_vessel_{vessel_date.isoformat()}_{vessel_key}_status"
-                        selected_status = st.session_state.get(status_key)
-                        record = existing.get(vessel_key)
-                        if not selected_status or selected_status == "Select status":
-                            if record:
-                                _archive_record_for_delete(
-                                    s,
-                                    record,
-                                    "ConvoyStatusVessel",
-                                    reason=f"Removed vessel convoy snapshot for {vessel_date} - {vessel_name}.",
-                                    label=f"{vessel_date}:{vessel_name}",
-                                )
-                                changes += 1
+                        selected_status = st.session_state.get(status_key, 'Select status')
+                        if selected_status == 'Select status':
                             continue
-                        selected_shuttle = st.session_state.get(shuttle_key) or "N/A"
-                        selected_stock = st.session_state.get(stock_key) or "N/A"
-                        if vessel_name.upper() == "MT TULJA TANVI":
-                            stock_candidates = tulja_stock
+                        if vessel_name in CONVOY_STATUS_SPECIAL_VESSELS:
+                            stock_data = special_display_snapshot.get(vessel_key, {})
+                            selected_shuttle = 'N/A'
+                            stock_value = stock_data.get('value') if stock_data else None
+                            display_label = stock_data.get('label') if stock_data else None
+                            if not display_label and stock_value is not None:
+                                display_label = f"{stock_value:,.2f}"
+                            selected_stock = display_label or 'N/A'
                         else:
-                            stock_candidates = vessel_stock_map.get(
-                                (vessel_name, selected_shuttle or ""), []
-                            )
-                        stock_value = None
-                        if selected_stock != "N/A":
+                            shuttle_key = f"convoy_status_vessel_{vessel_date.isoformat()}_{vessel_key}_shuttle"
+                            stock_key = f"convoy_status_vessel_{vessel_date.isoformat()}_{vessel_key}_stock"
+                            selected_shuttle = st.session_state.get(shuttle_key, 'N/A')
+                            selected_stock = st.session_state.get(stock_key, 'N/A')
+                            stock_value = None
+                            record = existing.get(vessel_key)
+                            stock_candidates = vessel_stock_map.get((vessel_name, selected_shuttle or ''), [])
                             for opt in stock_candidates:
-                                if opt["label"] == selected_stock:
-                                    stock_value = opt["value"]
+                                if opt['label'] == selected_stock:
+                                    stock_value = opt['value']
                                     break
                             if stock_value is None and record and record.stock_display == selected_stock:
                                 stock_value = record.stock_value_bbl
+                        record = existing.get(vessel_key)
                         if not record:
                             record = ConvoyStatusVessel(
                                 location_id=target_location_id,
                                 date=vessel_date,
                                 vessel_name=vessel_name,
                                 vessel_id=vessel_id_map.get(vessel_key),
-                                created_by=user.get("username", "unknown"),
+                                created_by=user.get('username', 'unknown'),
                             )
                             s.add(record)
-                        record.shuttle_no = None if selected_shuttle == "N/A" else selected_shuttle
-                        record.stock_display = None if selected_stock == "N/A" else selected_stock
+                        record.shuttle_no = None if selected_shuttle == 'N/A' else selected_shuttle
+                        record.stock_display = None if selected_stock == 'N/A' else selected_stock
                         record.stock_value_bbl = stock_value
                         record.status = selected_status
-                        record.updated_by = user.get("username")
+                        record.updated_by = user.get('username')
                         changes += 1
                     if changes:
                         s.commit()
@@ -23409,23 +24990,23 @@ elif page == "Convoy Status":
                 if changes:
                     SecurityManager.log_audit(
                         None,
-                        user["username"],
-                        "UPDATE",
-                        resource_type="ConvoyStatusVessel",
+                        user['username'],
+                        'UPDATE',
+                        resource_type='ConvoyStatusVessel',
                         resource_id=f"{target_location_id}:{vessel_date.isoformat()}",
                         location_id=target_location_id,
                         details=f"Saved {changes} vessel convoy rows for {vessel_date}",
-                        user_id=user.get("id"),
+                        user_id=user.get('id'),
                     )
-                st.success("Vessel convoy status saved.")
+                st.success('Vessel convoy status saved.')
                 import time as _t
                 _t.sleep(1)
                 _st_safe_rerun()
             except Exception as ex:
-                st.error(f"Failed to save vessel status: {ex}")
+                st.error(f'Failed to save vessel status: {ex}')
 
     # ---------------------- SAVED ENTRIES TAB ----------------------
-    with tabs[2]:
+    with tabs[tab_indices["saved"]]:
         st.markdown("#### Saved Entries")
         yade_saved_dates = _load_saved_dates(ConvoyStatusYade)
         vessel_saved_dates = _load_saved_dates(ConvoyStatusVessel)

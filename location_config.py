@@ -17,6 +17,43 @@ DEFAULT_CONFIG = {
         "show_yade_transactions": False,    # Enabled only for specific locations
         "show_toa_yade": False,             # Enabled only for specific locations
     },
+    "page_access": {
+        "Tank Transactions": True,
+        "Yade Transactions": True,
+        "Tanker Transactions": True,
+        "Yade Tracking": True,
+        "Yade-Vessel Mapping": True,
+        "Convoy Status": True,
+        "OTR-Vessel": True,
+        "FSO-Operations": True,
+        "TOA-Yade": True,
+        "OTR": True,
+        "BCCR": True,
+        "Material Balance": True,
+        "Reporting": True,
+    },
+    "tabs_access": {
+        "Tank Transactions": {
+            "Tank Transactions": True,
+            "Meter Transactions": True,
+            "River Draft": True,
+            "Produced Water": True,
+            "Condensate Records": True,
+            "Production": True
+        },
+        "FSO-Operations": {
+            "📊 OTR": True,
+            "📈 Material Balance": True
+        },
+        "BCCR": {
+            "Mapping": True,
+            "BCCR Report": True
+        },
+        "Yade-Vessel Mapping": {
+            "Mapping": True,
+            "Comparison": True
+        }
+    },
     "tank_transactions": {
         "enabled_operations": [
             "Opening Stock",

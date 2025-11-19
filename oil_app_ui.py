@@ -5137,6 +5137,7 @@ else:
             with get_session() as _s:
                 cfg = LocationConfig.get_config(_s, location_id)
             page_vis = cfg.get("page_visibility", {})
+            page_access = cfg.get("page_access", {})
             # Hide Tank Transactions page if disabled
             if not page_vis.get("show_tank_transactions", True) and "Tank Transactions" in base_pages:
                 base_pages.remove("Tank Transactions")
@@ -5151,6 +5152,11 @@ else:
             # Hide TOA-Yade page if disabled
             if not page_vis.get("show_toa_yade", False) and "TOA-Yade" in base_pages:
                 base_pages.remove("TOA-Yade")
+            for _p in list(base_pages):
+                if _p in {"Home", "Add Asset", "Manage Locations", "Manage Users", "Audit Log", "Recycle Bin", "Backup & Recovery", "Location Settings", "My Tasks", "2FA Settings", "Login History", "View Transactions"}:
+                    continue
+                if page_access.get(_p) is False and _p in base_pages:
+                    base_pages.remove(_p)
         except Exception:
             log_warning("Failed to apply page visibility settings", exc_info=True)
 
@@ -10955,6 +10961,18 @@ elif page == "Manage Users":
 # ================= TANK TRANSACTIONS =================
 elif page == "Tank Transactions":
     header("Tank Transactions")
+    try:
+        _user_role = st.session_state.get("auth_user", {}).get("role")
+        _loc_id = st.session_state.get("active_location_id")
+        if _user_role != "admin" and _loc_id:
+            from location_config import LocationConfig
+            with get_session() as _s:
+                _cfg = LocationConfig.get_config(_s, _loc_id)
+            if _cfg.get("page_access", {}).get("Tank Transactions") is False:
+                st.error("🚫 Tank Transactions page is disabled for this location.")
+                st.stop()
+    except Exception:
+        pass
 
     # -------- Check location access --------
     active_location_id = st.session_state.get("active_location_id")
@@ -11099,6 +11117,18 @@ elif page == "Tank Transactions":
         
         # Load location-specific configuration
         config = LocationConfig.get_config(s, active_location_id)
+        tabs_access = config.get("tabs_access", {})
+        tt_tabs = tabs_access.get("Tank Transactions", {})
+        if tt_tabs.get("Meter Transactions") is False:
+            _meter_tab = None
+        if tt_tabs.get("Condensate Records") is False:
+            _condensate_tab = None
+        if tt_tabs.get("Production") is False:
+            _gpp_tab = None
+        if tt_tabs.get("River Draft") is False:
+            _river_tab = None
+        if tt_tabs.get("Produced Water") is False:
+            _produced_water_tab = None
         tank_config = config.get("tank_transactions", {})
 
     # Get available operations from config
@@ -13552,6 +13582,18 @@ elif page == "Tank Transactions":
 # ================================= YADE TRANSACTIONS ================================
 elif page == "Yade Transactions":
     header("Yade Transactions")
+    try:
+        _user_role = st.session_state.get("auth_user", {}).get("role")
+        _loc_id = st.session_state.get("active_location_id")
+        if _user_role != "admin" and _loc_id:
+            from location_config import LocationConfig
+            with get_session() as _s:
+                _cfg = LocationConfig.get_config(_s, _loc_id)
+            if _cfg.get("page_access", {}).get("Yade Transactions") is False:
+                st.error("🚫 YADE Transactions page is disabled for this location.")
+                st.stop()
+    except Exception:
+        pass
     st.markdown("#### Record YADE Barge Loadings")
     
     # ============ LOCATION ACCESS CHECK ============
@@ -14296,6 +14338,18 @@ elif page == "Yade Transactions":
 
 elif page == "Yade Tracking":
     header("Yade Tracking")
+    try:
+        _user_role = st.session_state.get("auth_user", {}).get("role")
+        _loc_id = st.session_state.get("active_location_id")
+        if _user_role != "admin" and _loc_id:
+            from location_config import LocationConfig
+            with get_session() as _s:
+                _cfg = LocationConfig.get_config(_s, _loc_id)
+            if _cfg.get("page_access", {}).get("Yade Tracking") is False:
+                st.caption("Yade Tracking Access: **❌ Denied**")
+                st.stop()
+    except Exception:
+        pass
     st.markdown("#### Jetty Departure ↔ Agge Arrival tracker")
     st.caption("Live comparison of YADE voyages captured at Asemoku Jetty, Ndoni, and Agge.")
 
@@ -14488,6 +14542,18 @@ elif page == "Yade Tracking":
 
 elif page == "Tanker Transactions":
     header("Tanker Transactions")
+    try:
+        _user_role = st.session_state.get("auth_user", {}).get("role")
+        _loc_id = st.session_state.get("active_location_id")
+        if _user_role != "admin" and _loc_id:
+            from location_config import LocationConfig
+            with get_session() as _s:
+                _cfg = LocationConfig.get_config(_s, _loc_id)
+            if _cfg.get("page_access", {}).get("Tanker Transactions") is False:
+                st.error("🚫 Tanker Transactions page is disabled for this location.")
+                st.stop()
+    except Exception:
+        pass
     st.markdown("#### Record Tanker Dispatches")
     
     # ============ LOCATION ACCESS CHECK ============
@@ -15453,6 +15519,18 @@ elif page == "TOA-Yade":
     from reportlab.lib.utils import ImageReader
 
     header("TOA — YADE")
+    try:
+        _user_role = st.session_state.get("auth_user", {}).get("role")
+        _loc_id = st.session_state.get("active_location_id")
+        if _user_role != "admin" and _loc_id:
+            from location_config import LocationConfig
+            with get_session() as _s:
+                _cfg = LocationConfig.get_config(_s, _loc_id)
+            if _cfg.get("page_access", {}).get("TOA-Yade") is False:
+                st.error("🚫 TOA-Yade page is disabled for this location.")
+                st.stop()
+    except Exception:
+        pass
     
     # ============ LOCATION ACCESS CHECK ============
     active_location_id = st.session_state.get("active_location_id")
@@ -17773,6 +17851,18 @@ elif page == "View Transactions":
 # OTR — placeholder
 elif page == "OTR":
     header("Out-Turn Report")
+    try:
+        _user_role = st.session_state.get("auth_user", {}).get("role")
+        _loc_id = st.session_state.get("active_location_id")
+        if _user_role != "admin" and _loc_id:
+            from location_config import LocationConfig
+            with get_session() as _s:
+                _cfg = LocationConfig.get_config(_s, _loc_id)
+            if _cfg.get("page_access", {}).get("OTR") is False:
+                st.error("🚫 OTR page is disabled for this location.")
+                st.stop()
+    except Exception:
+        pass
 
     # ============ LOCATION ACCESS CHECK ============
     active_location_id = st.session_state.get("active_location_id")
@@ -18239,6 +18329,18 @@ elif page == "OTR":
 elif page == "BCCR":
     import re
     header("BCCR")
+    try:
+        _user_role = st.session_state.get("auth_user", {}).get("role")
+        _loc_id = st.session_state.get("active_location_id")
+        if _user_role != "admin" and _loc_id:
+            from location_config import LocationConfig
+            with get_session() as _s:
+                _cfg = LocationConfig.get_config(_s, _loc_id)
+            if _cfg.get("page_access", {}).get("BCCR") is False:
+                st.error("🚫 BCCR page is disabled for this location.")
+                st.stop()
+    except Exception:
+        pass
 
     active_location_id = st.session_state.get("active_location_id")
     user = st.session_state.get("auth_user")
@@ -18944,6 +19046,18 @@ elif page == "BCCR":
 # MATERIAL BALANCE — placeholder reports
 elif page == "Material Balance":
     header("Material Balance")
+    try:
+        _user_role = st.session_state.get("auth_user", {}).get("role")
+        _loc_id = st.session_state.get("active_location_id")
+        if _user_role != "admin" and _loc_id:
+            from location_config import LocationConfig
+            with get_session() as _s:
+                _cfg = LocationConfig.get_config(_s, _loc_id)
+            if _cfg.get("page_access", {}).get("Material Balance") is False:
+                st.error("🚫 Material Balance page is disabled for this location.")
+                st.stop()
+    except Exception:
+        pass
     
     from datetime import datetime, date, time, timedelta
     from io import BytesIO
@@ -20903,18 +21017,16 @@ elif page == "Location Settings":
         
         st.markdown("---")
         
-        # Include page access tab for toggling visibility of pages by location
         tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+            "🔓 Page Access",
             "🛢️ Tank Transactions",
             "🚢 YADE Transactions",
             "📊 OTR Settings",
             "🎨 UI Customization",
-            "🔓 Page Access",
             "🛥️ Vessel Assignments"
         ])
         
-        # ========== TAB 1: Tank Transactions ==========
-        with tab1:
+        with tab2:
             st.markdown("#### Tank Transaction Configuration")
             
             with st.form("tank_tx_config_form"):
@@ -21027,8 +21139,7 @@ elif page == "Location Settings":
                     except Exception as ex:
                         st.error(f"Failed to save: {ex}")
         
-        # ========== TAB 2: YADE Transactions ==========
-        with tab2:
+        with tab3:
             st.markdown("#### YADE Transaction Configuration")
             
             with st.form("yade_config_form"):
@@ -21120,8 +21231,7 @@ elif page == "Location Settings":
                     except Exception as ex:
                         st.error(f"Failed to save: {ex}")
         
-        # ========== TAB 3: OTR Settings ==========
-        with tab3:
+        with tab4:
             st.markdown("#### OTR Calculation Settings")
             
             with st.form("otr_config_form"):
@@ -21248,8 +21358,7 @@ elif page == "Location Settings":
                         except Exception as ex:
                             st.error(f"Failed to update vessel list: {ex}")
         
-        # ========== TAB 4: UI Customization ==========
-        with tab4:
+        with tab5:
             st.markdown("#### UI Customization")
             
             with st.form("ui_config_form"):
@@ -21292,59 +21401,119 @@ elif page == "Location Settings":
                     except Exception as ex:
                         st.error(f"Failed to save: {ex}")
 
-        # ========== TAB 5: Page Access ==========
-        with tab5:
+        with tab1:
             st.markdown("#### Page Access Permissions")
-            # Form to toggle which pages a location can access
             with st.form("page_access_form"):
-                # Current page visibility settings
                 page_vis = current_config.get("page_visibility", {})
-                show_tank = st.checkbox(
-                    "Allow Tank Transactions Page",
-                    value=page_vis.get("show_tank_transactions", True),
-                    key="config_show_tank"
-                )
-                show_tanker = st.checkbox(
-                    "Allow Tanker Transactions Page",
-                    value=page_vis.get("show_tanker_transactions", False),
-                    key="config_show_tanker"
-                )
-                show_yade = st.checkbox(
-                    "Allow YADE Transactions Page",
-                    value=page_vis.get("show_yade_transactions", False),
-                    key="config_show_yade"
-                )
-                show_toa = st.checkbox(
-                    "Allow TOA-Yade Page",
-                    value=page_vis.get("show_toa_yade", False),
-                    key="config_show_toa"
-                )
-                save_page_access = st.form_submit_button("💾 Save Page Access Settings", type="primary")
+                existing_access = current_config.get("page_access", {})
+                management_pages = {
+                    "Home",
+                    "Add Asset",
+                    "Manage Locations",
+                    "Manage Users",
+                    "Audit Log",
+                    "Recycle Bin",
+                    "Backup & Recovery",
+                    "Location Settings",
+                    "My Tasks",
+                    "2FA Settings",
+                    "Login History",
+                    "View Transactions",
+                }
+                all_pages = [p for p in ICONS.keys() if p not in management_pages]
+                cols = st.columns(3)
+                toggled = {}
+                for idx, p in enumerate(all_pages):
+                    with cols[idx % 3]:
+                        toggled[p] = st.checkbox(
+                            f"Allow {p}",
+                            value=existing_access.get(p, True),
+                            key=f"page_access_{p}"
+                        )
+                st.markdown("##### Tab Access Controls")
+                tabs_access = current_config.get("tabs_access", {})
+                with st.expander("Tank Transactions", expanded=False):
+                    tt_tabs = [
+                        "Tank Transactions",
+                        "Meter Transactions",
+                        "River Draft",
+                        "Produced Water",
+                        "Condensate Records",
+                        "Production",
+                    ]
+                    tt_cols = st.columns(3)
+                    tt_toggled = {}
+                    for i, t in enumerate(tt_tabs):
+                        with tt_cols[i % 3]:
+                            tt_toggled[t] = st.checkbox(
+                                t,
+                                value=tabs_access.get("Tank Transactions", {}).get(t, True),
+                                key=f"tabs_tt_{t}"
+                            )
+                with st.expander("FSO-Operations", expanded=False):
+                    fso_tabs = ["📊 OTR", "📈 Material Balance"]
+                    fso_cols = st.columns(2)
+                    fso_toggled = {}
+                    for i, t in enumerate(fso_tabs):
+                        with fso_cols[i % 2]:
+                            fso_toggled[t] = st.checkbox(
+                                t,
+                                value=tabs_access.get("FSO-Operations", {}).get(t, True),
+                                key=f"tabs_fso_{t}"
+                            )
+                with st.expander("BCCR", expanded=False):
+                    bccr_tabs = ["Mapping", "BCCR Report"]
+                    bccr_cols = st.columns(2)
+                    bccr_toggled = {}
+                    for i, t in enumerate(bccr_tabs):
+                        with bccr_cols[i % 2]:
+                            bccr_toggled[t] = st.checkbox(
+                                t,
+                                value=tabs_access.get("BCCR", {}).get(t, True),
+                                key=f"tabs_bccr_{t}"
+                            )
+                with st.expander("Yade-Vessel Mapping", expanded=False):
+                    yvm_tabs = ["Mapping", "Comparison"]
+                    yvm_cols = st.columns(2)
+                    yvm_toggled = {}
+                    for i, t in enumerate(yvm_tabs):
+                        with yvm_cols[i % 2]:
+                            yvm_toggled[t] = st.checkbox(
+                                t,
+                                value=tabs_access.get("Yade-Vessel Mapping", {}).get(t, True),
+                                key=f"tabs_yvm_{t}"
+                            )
+                save_page_access = st.form_submit_button("💾 Save Access Settings", type="primary")
                 if save_page_access:
                     new_config = current_config.copy()
-                    # Copy page_visibility to avoid mutating original
+                    new_config["page_access"] = toggled
                     new_page_vis = page_vis.copy()
-                    new_page_vis["show_tank_transactions"] = show_tank
-                    new_page_vis["show_tanker_transactions"] = show_tanker
-                    new_page_vis["show_yade_transactions"] = show_yade
-                    new_page_vis["show_toa_yade"] = show_toa
+                    new_page_vis["show_tank_transactions"] = toggled.get("Tank Transactions", True)
+                    new_page_vis["show_tanker_transactions"] = toggled.get("Tanker Transactions", True)
+                    new_page_vis["show_yade_transactions"] = toggled.get("Yade Transactions", True)
+                    new_page_vis["show_toa_yade"] = toggled.get("TOA-Yade", True)
                     new_config["page_visibility"] = new_page_vis
+                    new_tabs_access = tabs_access.copy()
+                    new_tabs_access["Tank Transactions"] = tt_toggled
+                    new_tabs_access["FSO-Operations"] = fso_toggled
+                    new_tabs_access["BCCR"] = bccr_toggled
+                    new_tabs_access["Yade-Vessel Mapping"] = yvm_toggled
+                    new_config["tabs_access"] = new_tabs_access
                     try:
                         with get_session() as s:
                             LocationConfig.save_config(s, location_id, new_config)
-                        st.success("✅ Page access settings saved!")
-                        # Log audit
+                        st.success("✅ Access settings saved!")
                         user = st.session_state.get("auth_user")
                         if user:
                             from security import SecurityManager
-                            with get_session() as s:
+                            with get_session() as s_a:
                                 SecurityManager.log_audit(
-                                    s,
+                                    s_a,
                                     user["username"],
                                     "UPDATE_LOCATION_CONFIG",
                                     resource_type="Location",
                                     resource_id=str(location_id),
-                                    details="Updated page access config",
+                                    details="Updated page/tab access config",
                                     user_id=user.get("id"),
                                 )
                         import time
@@ -23148,6 +23317,18 @@ elif page == "Login History":
 # ========================= OTR-VESSEL PAGE =========================
 elif page == "OTR-Vessel":
     header("OTR-Vessel Operations")
+    try:
+        _user_role = st.session_state.get("auth_user", {}).get("role")
+        _loc_id = st.session_state.get("active_location_id")
+        if _user_role != "admin" and _loc_id:
+            from location_config import LocationConfig
+            with get_session() as _s:
+                _cfg = LocationConfig.get_config(_s, _loc_id)
+            if _cfg.get("page_access", {}).get("OTR-Vessel") is False:
+                st.error("🚫 OTR-Vessel page is disabled for this location.")
+                st.stop()
+    except Exception:
+        pass
     
     from datetime import datetime, date, timedelta
     import pandas as pd
@@ -24272,6 +24453,7 @@ elif page == "Convoy Status":
         TOAYadeSummary,
         TOAYadeStage,
         OTRVessel,
+        LocationVessel,
         Vessel,
         FSOOperation,
         ConvoyStatusYade,
@@ -24338,12 +24520,23 @@ elif page == "Convoy Status":
     is_utapate = target_location_norm == "utapate"
     show_yade_tab = not is_utapate
 
-    if is_agge:
-        active_vessel_names = ["MT TULJA TANVI"]
-    elif is_utapate:
-        active_vessel_names = ["MT TULJA KALYANI"]
-    else:
-        active_vessel_names = CONVOY_STATUS_SPECIAL_VESSEL_ORDER.copy()
+    with get_session() as s:
+        assigned_rows = (
+            s.query(LocationVessel)
+            .filter(LocationVessel.location_id == target_location_id, LocationVessel.is_active == True)
+            .all()
+        )
+        assigned_vessel_ids = [row.vessel_id for row in assigned_rows]
+        if assigned_vessel_ids:
+            _assigned_vessels = (
+                s.query(Vessel)
+                .filter(Vessel.id.in_(assigned_vessel_ids))
+                .order_by(Vessel.name)
+                .all()
+            )
+            active_vessel_names = [v.name for v in _assigned_vessels]
+        else:
+            active_vessel_names = []
 
     # Determine if Asemoku Jetty data should be shown
     asemoku_location_id = next(
@@ -24485,7 +24678,7 @@ elif page == "Convoy Status":
         return convoy_map, stock_map
 
     def _load_vessel_dropdown_data(
-        target_date: date, loc_id: int, special_location_map: Dict[str, Dict[str, Any]]
+        target_date: date, loc_id: int, special_location_map: Dict[str, Dict[str, Any]], allowed_vessel_ids: List[int]
     ):
         shuttle_map: Dict[str, List[str]] = defaultdict(list)
         stock_map: Dict[tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
@@ -24501,23 +24694,26 @@ elif page == "Convoy Status":
                 return str(val)
 
         with get_session() as s:
-            query = (
-                s.query(
-                    Vessel.name,
-                    OTRVessel.shuttle_no,
-                    OTRVessel.closing_stock,
-                    OTRVessel.time,
-                    OTRVessel.date,
+            if not allowed_vessel_ids:
+                otr_rows = []
+            else:
+                query = (
+                    s.query(
+                        Vessel.name,
+                        OTRVessel.shuttle_no,
+                        OTRVessel.closing_stock,
+                        OTRVessel.time,
+                        OTRVessel.date,
+                    )
+                    .join(Vessel, Vessel.id == OTRVessel.vessel_id)
+                    .filter(
+                        OTRVessel.location_id == loc_id,
+                        OTRVessel.vessel_id.in_(allowed_vessel_ids),
+                    )
+                    .order_by(OTRVessel.date.desc(), OTRVessel.time.desc().nullslast())
+                    .limit(1000)
                 )
-                .join(Vessel, Vessel.id == OTRVessel.vessel_id)
-                .filter(
-                    OTRVessel.location_id == loc_id,
-                    Vessel.name.in_(CONVOY_STATUS_VESSEL_NAMES),
-                )
-                .order_by(OTRVessel.date.desc(), OTRVessel.time.desc().nullslast())
-                .limit(1000)
-            )
-            otr_rows = query.all()
+                otr_rows = query.all()
 
         for vessel_name, shuttle_no, closing_stock, tx_time, tx_date in otr_rows:
             vessel_name = _norm_txt(vessel_name)
@@ -24832,7 +25028,7 @@ elif page == "Convoy Status":
             st.session_state['convoy_status_vessel_date'] = date.today()
         vessel_date = st.date_input('Select Date', key='convoy_status_vessel_date')
         shuttle_map, vessel_stock_map, special_stock_map = _load_vessel_dropdown_data(
-            vessel_date, target_location_id, special_vessel_locations
+            vessel_date, target_location_id, special_vessel_locations, assigned_vessel_ids
         )
         saved_vessel_records = _load_saved_vessel_records(target_location_id, vessel_date)
 
@@ -25202,6 +25398,18 @@ elif page == "Convoy Status":
 
 # ========================= REPORTING PAGE =========================
 elif page == "Reporting":
+    try:
+        _user_role = st.session_state.get("auth_user", {}).get("role")
+        _loc_id = st.session_state.get("active_location_id")
+        if _user_role != "admin" and _loc_id:
+            from location_config import LocationConfig
+            with get_session() as _s:
+                _cfg = LocationConfig.get_config(_s, _loc_id)
+            if _cfg.get("page_access", {}).get("Reporting") is False:
+                st.error("🚫 Reporting page is disabled for this location.")
+                st.stop()
+    except Exception:
+        pass
     render_reports_page()
 
 # ========================= YADE-VESSEL MAPPING =========================
@@ -26047,6 +26255,18 @@ elif page == "Yade-Vessel Mapping":
 # ========================= FSO-OPERATIONS PAGE =========================
 elif page == "FSO-Operations":
     header("FSO-Operations")
+    try:
+        _user_role = st.session_state.get("auth_user", {}).get("role")
+        _loc_id = st.session_state.get("active_location_id")
+        if _user_role != "admin" and _loc_id:
+            from location_config import LocationConfig
+            with get_session() as _s:
+                _cfg = LocationConfig.get_config(_s, _loc_id)
+            if _cfg.get("page_access", {}).get("FSO-Operations") is False:
+                st.caption("FSO-Operations Access: **❌ Denied**")
+                st.stop()
+    except Exception:
+        pass
     
     from datetime import time as dt_time, datetime, date, timedelta
     import pandas as pd
@@ -26060,6 +26280,7 @@ elif page == "FSO-Operations":
     from reportlab.lib.enums import TA_CENTER
     from io import BytesIO
     import base64
+    from models import FSOOperation, Vessel, LocationVessel
     
     # ============ HELPER FUNCTIONS ============
     
@@ -26682,9 +26903,29 @@ elif page == "FSO-Operations":
     st.markdown("---")
     st.success(f"✅ **Active FSO:** {st.session_state.selected_fso_vessel}")
     
-    # ============ FSO-OPERATIONS ============
-    from models import FSOOperation
+    # ============ VESSEL DROPDOWN OPTIONS FOR OTR ============
+    try:
+        with get_session() as s:
+            assigned_vessels_query = (
+                s.query(Vessel)
+                .join(LocationVessel, LocationVessel.vessel_id == Vessel.id)
+                .filter(
+                    LocationVessel.location_id == active_location_id,
+                    LocationVessel.is_active == True,
+                    Vessel.status == "ACTIVE",
+                )
+                .order_by(Vessel.name)
+                .all()
+            )
+    except Exception as ex:
+        st.error(f"❌ Failed to load vessels for this location: {ex}")
+        assigned_vessels_query = []
 
+    # Only names are needed for OTR entry
+    vessel_name_options = [v.name for v in assigned_vessels_query] if assigned_vessels_query else []
+
+    # ============ FSO-OPERATIONS ============
+    # FSOOperation is already imported at the top of this page
     tab_otr, tab_material_balance = st.tabs(["📊 OTR", "📈 Material Balance"])
 
     # ==================== TAB 1: OTR ====================
@@ -26753,9 +26994,37 @@ elif page == "FSO-Operations":
                         entry_shuttle = st.text_input("Shuttle No *", placeholder="SH-001", key="fso_new_shuttle")
                     
                     with form_col2:
-                        entry_vessel = st.text_input("Vessel Name *", placeholder="MT Vessel", key="fso_new_vessel")
-                        entry_operation = st.selectbox("Operation *", ["Receipt", "Export", "Stock Opening"], key="fso_new_operation")
-                        entry_vessel_qty = st.number_input("Vessel Quantity (bbls)", min_value=0.0, step=0.01, key="fso_new_vessel_qty")
+                        # Vessel name from vessels assigned to this location
+                        if vessel_name_options:
+                            entry_vessel = st.selectbox(
+                                "Vessel Name *",
+                                options=vessel_name_options,
+                                key="fso_new_vessel",
+                            )
+                        else:
+                            # Fallback to manual entry if no vessels are assigned yet
+                            entry_vessel = st.text_input(
+                                "Vessel Name *",
+                                placeholder="MT Vessel",
+                                key="fso_new_vessel",
+                            )
+                            st.caption(
+                                "No vessels assigned to this location. "
+                                "Assign vessels in Asset → Location Vessel Mapping to enable dropdown."
+                            )
+
+                        entry_operation = st.selectbox(
+                            "Operation *",
+                            ["Receipt", "Export", "Stock Opening"],
+                            key="fso_new_operation",
+                        )
+                        entry_vessel_qty = st.number_input(
+                            "Vessel Quantity (bbls)",
+                            min_value=0.0,
+                            step=0.01,
+                            key="fso_new_vessel_qty",
+                        )
+
                     
                     with form_col3:
                         entry_opening = st.number_input("Opening Stock (bbls) *", min_value=0.0, step=0.01, key="fso_new_opening")
@@ -26850,8 +27119,9 @@ elif page == "FSO-Operations":
                                             details=f"FSO: {st.session_state.selected_fso_vessel}, Vessel: {entry_vessel}",
                                             user_id=user.get("id"),
                                         )
-                                        
-                                    st.success(f"✅ Entry saved! ID: {new_entry.id}")
+                                        s.commit()
+                                        new_id = new_entry.id
+                                    st.success(f"✅ Entry saved! ID: {new_id}")
                                     st.balloons()
                                     import time
                                     time.sleep(1)

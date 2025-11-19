@@ -21,6 +21,7 @@ import math
 CONDENSATE_M3_TO_BBL = 6.289
 WAT60_CONST = 999.012
 from db import get_session, init_db, engine
+from material_balance_calculator import MaterialBalanceCalculator as MBC
 from sqlalchemy import text, func, and_, or_
 from sqlalchemy.orm import joinedload
 from sqlalchemy.exc import IntegrityError
@@ -30,6 +31,8 @@ from security import SecurityManager
 from task_manager import TaskManager
 from typing import Any, Dict, Optional, List, Tuple
 from collections import defaultdict
+from functools import lru_cache
+import re
 # Models (aligned with models.py)
 from models import (
     Tank, TankStatus, YadeBarge,
@@ -118,6 +121,506 @@ FSO_MATERIAL_BALANCE_STATE_KEYS = [
 
 # --- detect / load reportlab at runtime (avoids "install reportlab" loop) ---
 import importlib
+
+# --- Report Builder Source Metadata ------------------------------------------------------------
+REPORT_DAY_START_TIME = time(6, 1)
+REPORT_SOURCE_DEFINITIONS = [
+    {
+        "key": "otr_vessel",
+        "table": "otr_vessel",
+        "label": "OTR Vessel",
+        "class_name": "OTRVessel",
+        "date_field": "date",
+        "time_field": "time",
+        "location_field": "location_id",
+        "sort": ("date", "time"),
+        "aliases": ["OTRVessel"],
+    },
+    {
+        "key": "convoy_status_vessel",
+        "table": "convoy_status_vessel",
+        "label": "Convoy Status (Vessel)",
+        "class_name": "ConvoyStatusVessel",
+        "date_field": "date",
+        "time_field": None,
+        "location_field": "location_id",
+        "sort": ("date", "vessel_name"),
+        "aliases": ["ConvoyStatusVessel"],
+    },
+    {
+        "key": "convoy_status_yade",
+        "table": "convoy_status_yade",
+        "label": "Convoy Status (YADE)",
+        "class_name": "ConvoyStatusYade",
+        "date_field": "date",
+        "time_field": None,
+        "location_field": "location_id",
+        "sort": ("date", "yade_barge_id"),
+        "aliases": ["ConvoyStatusYade"],
+    },
+    {
+        "key": "fso_operations",
+        "table": "fso_operations",
+        "label": "FSO Operations",
+        "class_name": "FSOOperation",
+        "date_field": "date",
+        "time_field": "time",
+        "location_field": "location_id",
+        "sort": ("date", "time"),
+        "aliases": ["FSOOperation"],
+    },
+    {
+        "key": "gpp_production_records",
+        "table": "gpp_production_records",
+        "label": "GPP Production",
+        "class_name": "GPPProductionRecord",
+        "date_field": "date",
+        "time_field": None,
+        "location_field": "location_id",
+        "sort": ("date",),
+        "aliases": ["GPPProductionRecord"],
+    },
+    {
+        "key": "tank_transactions",
+        "table": "tank_transactions",
+        "label": "Tank Transactions",
+        "class_name": "TankTransaction",
+        "date_field": "date",
+        "time_field": "time",
+        "location_field": "location_id",
+        "sort": ("date", "time"),
+        "aliases": ["TankTransaction"],
+    },
+    {
+        "key": "location_tanker_entries",
+        "table": "location_tanker_entries",
+        "label": "Location Tanker Entries",
+        "class_name": "LocationTankerEntry",
+        "date_field": "date",
+        "time_field": None,
+        "location_field": "location_id",
+        "sort": ("date", "serial_no"),
+        "aliases": ["LocationTankerEntry"],
+    },
+    {
+        "key": "meter_transactions",
+        "table": "meter_transactions",
+        "label": "Meter Transactions",
+        "class_name": "MeterTransaction",
+        "date_field": "date",
+        "time_field": None,
+        "location_field": "location_id",
+        "sort": ("date",),
+        "aliases": ["MeterTransaction"],
+    },
+    {
+        "key": "ofs_production_evacuation_records",
+        "table": "ofs_production_evacuation_records",
+        "label": "OFS Production & Evacuation",
+        "class_name": "OFSProductionEvacuationRecord",
+        "date_field": "date",
+        "time_field": None,
+        "location_field": "location_id",
+        "sort": ("date", "serial_no"),
+        "aliases": ["OFSProductionEvacuationRecord"],
+    },
+    {
+        "key": "produced_water_records",
+        "table": "produced_water_records",
+        "label": "Produced Water Records",
+        "class_name": "ProducedWaterRecord",
+        "date_field": "date",
+        "time_field": None,
+        "location_field": "location_id",
+        "sort": ("date",),
+        "aliases": ["ProducedWaterRecord"],
+    },
+    {
+        "key": "river_draft_records",
+        "table": "river_draft_records",
+        "label": "River Draft Records",
+        "class_name": "RiverDraftRecord",
+        "date_field": "date",
+        "time_field": None,
+        "location_field": "location_id",
+        "sort": ("date",),
+        "aliases": ["RiverDraftRecord"],
+    },
+    {
+        "key": "tanker_transactions",
+        "table": "tanker_transactions",
+        "label": "Tanker Transactions",
+        "class_name": "TankerTransaction",
+        "date_field": "transaction_date",
+        "time_field": "transaction_time",
+        "location_field": "location_id",
+        "sort": ("transaction_date", "transaction_time"),
+        "aliases": ["TankerTransaction"],
+    },
+    {
+        "key": "toa_yade_summary",
+        "table": "toa_yade_summary",
+        "label": "TOA YADE Summary",
+        "class_name": "TOAYadeSummary",
+        "date_field": "date",
+        "time_field": "time",
+        "location_field": None,
+        "sort": ("date", "time"),
+        "aliases": ["TOAYadeSummary"],
+    },
+    {
+        "key": "otr_records",
+        "table": "otr_records",
+        "label": "OTR Records",
+        "class_name": "OTRRecord",
+        "date_field": "date",
+        "time_field": "time",
+        "location_field": "location_id",
+        "sort": ("date", "time"),
+        "aliases": ["OTRRecord"],
+        "extra_fields": [
+            "Net Rece/Disp (bbls)",
+            "Net Water Rece/Disp (bbls)",
+        ],
+    },
+    {
+        "key": "toa_tanker",
+        "table": "toa_tanker",
+        "label": "TOA Tanker",
+        "class_name": "TOATanker",
+        "date_field": "transaction_date",
+        "time_field": None,
+        "location_field": "location_id",
+        "sort": ("transaction_date", "tanker_name"),
+        "aliases": ["TOATanker"],
+    },
+    {
+        "key": "material_balance",
+        "table": "material_balance",
+        "label": "Material Balance",
+        "class_name": None,
+        "date_field": "Date",
+        "time_field": None,
+        "location_field": None,
+        "sort": ("Date",),
+        "aliases": ["MaterialBalance"],
+        "type": "material_balance",
+    },
+    {
+        "key": "fso_material_balance",
+        "table": "fso_material_balance",
+        "label": "FSO Material Balance",
+        "class_name": None,
+        "date_field": "Date",
+        "time_field": None,
+        "location_field": None,
+        "sort": ("Date",),
+        "aliases": ["FSO-MaterialBalance"],
+        "type": "fso_material_balance",
+    },
+    {
+        "key": "condensate",
+        "table": "tank_transactions",
+        "label": "Condensate Receipts",
+        "class_name": "TankTransaction",
+        "date_field": "date",
+        "time_field": "time",
+        "location_field": "location_id",
+        "sort": ("date", "time"),
+        "aliases": ["Condensate"],
+        "filter_mode": "condensate_only",
+    },
+]
+REPORT_SOURCE_MAP = {entry["key"]: entry for entry in REPORT_SOURCE_DEFINITIONS}
+REPORT_SOURCE_ALIAS_MAP = {}
+for entry in REPORT_SOURCE_DEFINITIONS:
+    REPORT_SOURCE_ALIAS_MAP[entry["key"].lower()] = entry["key"]
+    for alias in entry.get("aliases", []):
+        REPORT_SOURCE_ALIAS_MAP[alias.lower()] = entry["key"]
+
+PRIMARY_SOURCE_ORDER = [
+    "otr_vessel",
+    "convoy_status_vessel",
+    "convoy_status_yade",
+    "fso_operations",
+    "gpp_production_records",
+    "tank_transactions",
+    "location_tanker_entries",
+    "meter_transactions",
+    "ofs_production_evacuation_records",
+    "produced_water_records",
+    "river_draft_records",
+    "tanker_transactions",
+    "toa_yade_summary",
+    "otr_records",
+    "toa_tanker",
+    "material_balance",
+    "fso_material_balance",
+    "condensate",
+]
+
+@lru_cache(maxsize=None)
+def _get_model_class(class_name: str):
+    models_module = importlib.import_module("models")
+    return getattr(models_module, class_name)
+
+def _resolve_source_key(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    key = str(value).strip()
+    if not key:
+        return None
+    if key in REPORT_SOURCE_MAP:
+        return key
+    lowered = key.lower()
+    return REPORT_SOURCE_ALIAS_MAP.get(lowered, None)
+
+def _get_source_meta(value: Optional[str]) -> Optional[dict]:
+    key = _resolve_source_key(value)
+    if not key:
+        return None
+    return REPORT_SOURCE_MAP.get(key)
+
+@lru_cache(maxsize=None)
+def _get_source_fields(value: Optional[str]) -> list[str]:
+    meta = _get_source_meta(value)
+    if not meta:
+        return []
+    model_name = meta.get("class_name")
+    if not model_name:
+        return []
+    try:
+        model_cls = _get_model_class(model_name)
+        fields = list(model_cls.__table__.columns.keys())
+    except Exception:
+        fields = []
+    if meta.get("extra_fields"):
+        fields.extend(meta["extra_fields"])
+    return fields
+
+@lru_cache(maxsize=None)
+def _get_model_columns(value: Optional[str]) -> list[str]:
+    meta = _get_source_meta(value)
+    if not meta:
+        return []
+    try:
+        model_cls = _get_model_class(meta["class_name"])
+        return list(model_cls.__table__.columns.keys())
+    except Exception:
+        return []
+
+def _available_primary_source_keys() -> list[str]:
+    ordered_keys = []
+    for key in PRIMARY_SOURCE_ORDER:
+        if key in REPORT_SOURCE_MAP and key not in ordered_keys:
+            ordered_keys.append(key)
+    for key in REPORT_SOURCE_MAP.keys():
+        if key not in ordered_keys:
+            ordered_keys.append(key)
+    return ordered_keys
+
+def _format_source_label(key: str) -> str:
+    meta = REPORT_SOURCE_MAP.get(key)
+    if not meta:
+        return key
+    return f"{meta['label']} ({meta['table']})"
+
+def _format_source_option(value: str) -> str:
+    meta = _get_source_meta(value)
+    if meta:
+        return _format_source_label(meta["key"])
+    if value:
+        return f"{value} (legacy)"
+    return "(legacy)"
+
+def _derive_report_date(base_date: Optional[date], maybe_time) -> Optional[date]:
+    if not base_date:
+        return None
+    if maybe_time is None:
+        return base_date
+    t_obj = convert_to_time_object(maybe_time)
+    if not isinstance(t_obj, time):
+        return base_date
+    if t_obj < REPORT_DAY_START_TIME:
+        return base_date - timedelta(days=1)
+    return base_date
+
+def _combine_for_bucket(base_date: Optional[date], maybe_time) -> Optional[datetime]:
+    if not base_date:
+        return None
+    t_obj = convert_to_time_object(maybe_time) if maybe_time is not None else REPORT_DAY_START_TIME
+    if not isinstance(t_obj, time):
+        t_obj = REPORT_DAY_START_TIME
+    return datetime.combine(base_date, t_obj)
+
+def _pluck_value(row: Any, field: Optional[str]):
+    if not field:
+        return None
+    try:
+        return getattr(row, field)
+    except Exception:
+        if isinstance(row, dict):
+            return row.get(field)
+    return None
+
+def _matches_operation_filter(row: Any, expected: str) -> bool:
+    if not expected:
+        return True
+    op_val = _pluck_value(row, "operation")
+    if op_val is None:
+        return False
+    op_text = getattr(op_val, "value", op_val)
+    return str(op_text) == expected
+
+def _get_location_obj(session, loc_id: Optional[int]):
+    if not loc_id:
+        return None
+    try:
+        from models import Location
+        return session.query(Location).filter(Location.id == int(loc_id)).one_or_none()
+    except Exception:
+        return None
+
+def _calculate_material_balance_rows(session, location_id: Optional[int], date_from: date, date_to: date):
+    loc_obj = _get_location_obj(session, location_id)
+    if not loc_obj:
+        return []
+    try:
+        rows = MBC.calculate_material_balance(
+            None,
+            getattr(loc_obj, "code", ""),
+            date_from,
+            date_to,
+            location_id=location_id,
+        )
+    except Exception:
+        rows = []
+    return rows or []
+
+def _material_balance_columns_for_location(location_id: Optional[int]) -> list[str]:
+    if not location_id:
+        return []
+    try:
+        with get_session() as s_loc:
+            sample_rows = _calculate_material_balance_rows(s_loc, location_id, date.today() - timedelta(days=7), date.today())
+    except Exception:
+        sample_rows = []
+    if not sample_rows:
+        return ["Date"]
+    try:
+        df_tmp = pd.DataFrame(sample_rows)
+        return list(df_tmp.columns)
+    except Exception:
+        sample = sample_rows[0]
+        if isinstance(sample, dict):
+            return list(sample.keys())
+    return ["Date"]
+
+_COL_INDEX_PATTERN = re.compile(r"\bcolumn\s*(\d+)\b", re.IGNORECASE)
+_BRACKETED_COL_PATTERN = re.compile(r"\[(.+?)\]")
+
+def _normalize_calc_expression(expr: str, columns: list[str]) -> str:
+    def _idx_repl(match):
+        idx = int(match.group(1)) - 1
+        if 0 <= idx < len(columns):
+            return f"`{columns[idx]}`"
+        return match.group(0)
+    result = _COL_INDEX_PATTERN.sub(_idx_repl, expr)
+    def _bracket_repl(match):
+        name = match.group(1).strip()
+        return f"`{name}`" if name else match.group(0)
+    result = _BRACKETED_COL_PATTERN.sub(_bracket_repl, result)
+    return result
+
+def _fetch_source_rows(
+    source_key: str,
+    session,
+    location_id: Optional[int],
+    date_from: date,
+    date_to: date,
+):
+    meta = REPORT_SOURCE_MAP.get(source_key)
+    if not meta:
+        return []
+    special_type = meta.get("type")
+    if special_type == "material_balance":
+        return _calculate_material_balance_rows(session, location_id, date_from, date_to)
+    if special_type == "fso_material_balance":
+        return []
+    try:
+        model_cls = _get_model_class(meta["class_name"])
+    except Exception:
+        return []
+    query = session.query(model_cls)
+    location_field = meta.get("location_field")
+    if location_field and location_id:
+        try:
+            query = query.filter(getattr(model_cls, location_field) == location_id)
+        except Exception:
+            pass
+    date_attr = getattr(model_cls, meta["date_field"], None)
+    if date_attr is not None:
+        range_start = date_from - timedelta(days=1) if meta.get("time_field") else date_from
+        range_end = date_to + timedelta(days=1) if meta.get("time_field") else date_to
+        query = query.filter(date_attr >= range_start, date_attr <= range_end)
+    sort_fields = meta.get("sort") or (meta["date_field"],)
+    for field_name in sort_fields:
+        sort_attr = getattr(model_cls, field_name, None)
+        if sort_attr is not None:
+            query = query.order_by(sort_attr.asc())
+    try:
+        rows = query.all()
+    except Exception:
+        rows = []
+    if meta.get("filter_mode") == "condensate_only":
+        rows = [r for r in rows if getattr(r, "condensate_qty_m3", None) not in (None, 0)]
+    return rows
+
+def _load_rows_for_any_source(
+    source_name: Optional[str],
+    session,
+    location_id: Optional[int],
+    date_from: date,
+    date_to: date,
+) -> tuple[list[Any], Optional[str]]:
+    canonical = _resolve_source_key(source_name)
+    if canonical:
+        return _fetch_source_rows(canonical, session, location_id, date_from, date_to), canonical
+    if not source_name:
+        return [], None
+    normalized = str(source_name).strip()
+    legacy_key = normalized.lower().replace("-", "").replace("_", "")
+    legacy_map = {
+        "materialbalance": "material_balance",
+        "fsomaterialbalance": "fso_material_balance",
+        "condensate": "condensate",
+    }
+    mapped = legacy_map.get(legacy_key)
+    if mapped:
+        return _fetch_source_rows(mapped, session, location_id, date_from, date_to), mapped
+    return [], None
+
+def _discover_source_fields(source_value: Optional[str], src_location_id: Optional[int]) -> list[str]:
+    key = _resolve_source_key(source_value) or str(source_value or "")
+    if key == "material_balance":
+        return _material_balance_columns_for_location(src_location_id)
+    if key == "fso_material_balance":
+        return [
+            "Date",
+            "Opening Stock",
+            "Opening Water",
+            "Receipts",
+            "Exports",
+            "Closing Stock",
+            "Closing Water",
+            "Loss/Gain",
+        ]
+    if key == "condensate":
+        return _get_source_fields("tank_transactions")
+    try:
+        return _get_source_fields(key)
+    except Exception:
+        return []
 # ---- Streamlit safe rerun helper (prevents 'DeltaGenerator.rerun' errors) ----
 def _st_safe_rerun():
     try:
@@ -2634,6 +3137,297 @@ def render_reports_page():
         st.stop()
 
     st.caption(f"📍 **Active Location:** {loc.name} ({loc.code})")
+
+    try:
+        from sqlalchemy import or_
+        from models import ReportDefinition
+        with get_session() as s:
+            custom_reports = (
+                s.query(ReportDefinition)
+                .filter(
+                    ReportDefinition.is_active == True,
+                    or_(ReportDefinition.location_id == active_location_id, ReportDefinition.location_id.is_(None)),
+                )
+                .order_by(ReportDefinition.name)
+                .all()
+            )
+        if custom_reports:
+            st.markdown("### Custom Reports")
+            cr_tabs = st.tabs([r.name for r in custom_reports])
+            for i, r in enumerate(custom_reports):
+                with cr_tabs[i]:
+                    try:
+                        cfg = json.loads(r.config_json or "{}")
+                    except Exception:
+                        cfg = {}
+                    mode = str(cfg.get("mode") or "").strip()
+                    src = str(cfg.get("primary_source") or "").strip()
+                    columns = cfg.get("columns") or []
+                    filter_cols = st.columns(2)
+                    d_from = filter_cols[0].date_input("From date", value=date.today() - timedelta(days=30), key=f"cr_from_{r.id}")
+                    d_to = filter_cols[1].date_input("To date", value=date.today(), key=f"cr_to_{r.id}")
+                    loc_id_for_src = cfg.get("source_location_id") or active_location_id
+                    # Date-Merge mode: build per-date columns from multiple sources/locations
+                    if mode == "date_merge":
+                        mappings = cfg.get("mappings") or []
+                        cur = d_from
+                        date_list = []
+                        while cur <= d_to:
+                            date_list.append(cur)
+                            cur = cur + timedelta(days=1)
+                        df = pd.DataFrame({"Date": [d.strftime("%Y-%m-%d") for d in date_list]})
+                        def _load_rows_for_mapping(s2, mapping):
+                            src_name = mapping.get("source")
+                            loc_id = mapping.get("location_id") or active_location_id
+                            rows, resolved_key = _load_rows_for_any_source(src_name, s2, loc_id, d_from, d_to)
+                            op_filter = (mapping.get("operation_filter") or "").strip()
+                            if op_filter:
+                                rows = [row for row in rows if _matches_operation_filter(row, op_filter)]
+                            return rows, resolved_key
+
+                        with get_session() as s2:
+                            for m in mappings:
+                                label = m.get("label")
+                                field = m.get("field")
+                                dt_field = m.get("date_field") or "date"
+                                agg = (m.get("aggregate") or "sum").lower()
+                                rows, resolved_key = _load_rows_for_mapping(s2, m)
+                                meta = _get_source_meta(resolved_key) if resolved_key else None
+                                time_field = meta.get("time_field") if meta else None
+                                grouped = defaultdict(list)
+                                for r_obj in rows:
+                                    d_val = _pluck_value(r_obj, dt_field)
+                                    base_date = None
+                                    t_val = None
+                                    if isinstance(d_val, datetime):
+                                        base_date = d_val.date()
+                                        t_val = d_val.time()
+                                    else:
+                                        base_date = d_val
+                                        if time_field:
+                                            t_val = _pluck_value(r_obj, time_field)
+                                        else:
+                                            t_val = _pluck_value(r_obj, "time") or _pluck_value(r_obj, "transaction_time")
+                                    report_date = _derive_report_date(base_date, t_val)
+                                    if report_date is None or report_date < d_from or report_date > d_to:
+                                        continue
+                                    grouped[report_date].append(r_obj)
+                                values = []
+                                for d_cur in date_list:
+                                    bucket_rows = grouped.get(d_cur, [])
+                                    if not bucket_rows:
+                                        values.append(None)
+                                        continue
+                                    agg_val = None
+                                    if agg == "sum":
+                                        total = 0.0
+                                        for r_obj in bucket_rows:
+                                            v_raw = _pluck_value(r_obj, field)
+                                            try:
+                                                total += float(v_raw or 0.0)
+                                            except Exception:
+                                                try:
+                                                    total += float(str(v_raw)) if v_raw is not None else 0.0
+                                                except Exception:
+                                                    pass
+                                        agg_val = total
+                                    elif agg == "last":
+                                        agg_val = _pluck_value(bucket_rows[-1], field)
+                                    elif agg == "first":
+                                        agg_val = _pluck_value(bucket_rows[0], field)
+                                    else:
+                                        agg_val = _pluck_value(bucket_rows[-1], field)
+                                    values.append(agg_val)
+                                df[label] = values
+                        calcs = cfg.get("calculations") or []
+                        if calcs:
+                            for c in calcs:
+                                lbl = str(c.get("label") or "").strip()
+                                expr = str(c.get("expression") or "").strip()
+                                if lbl and expr:
+                                    try:
+                                        normalized_expr = _normalize_calc_expression(expr, df.columns.tolist())
+                                        df[lbl] = df.eval(normalized_expr)
+                                    except Exception:
+                                        df[lbl] = None
+                        st.dataframe(df, use_container_width=True, hide_index=True)
+                        col_dl, col_pdf = st.columns(2)
+                        with col_dl:
+                            xbio = BytesIO()
+                            with pd.ExcelWriter(xbio, engine="xlsxwriter") as writer:
+                                df.to_excel(writer, sheet_name=(r.slug or "Report")[:31], index=False)
+                            st.download_button(
+                                "Download",
+                                data=xbio.getvalue(),
+                                file_name=f"{r.slug or 'report'}_{d_from}_{d_to}.xlsx",
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                use_container_width=True,
+                                key=f"cr_xlsx_{r.id}",
+                            )
+                        with col_pdf:
+                            from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+                            from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+                            from reportlab.lib.enums import TA_CENTER
+                            from reportlab.lib.pagesizes import A4
+                            from reportlab.lib import colors
+                            pdf_buf = BytesIO()
+                            doc = SimpleDocTemplate(pdf_buf, pagesize=A4)
+                            styles = getSampleStyleSheet()
+                            title_style = ParagraphStyle('CRT', parent=styles['Heading1'], alignment=TA_CENTER)
+                            elems = [Paragraph(r.name, title_style), Paragraph(f"{d_from} to {d_to}", styles['Normal']), Spacer(1, 8)]
+                            tbl = Table([list(df.columns)] + df.astype(str).values.tolist(), repeatRows=1)
+                            tbl.setStyle(TableStyle([
+                                ('BACKGROUND',(0,0),(-1,0),colors.lightgrey),
+                                ('GRID',(0,0),(-1,-1),0.25,colors.grey),
+                                ('ALIGN',(0,0),(-1,-1),'CENTER')
+                            ]))
+                            elems.append(tbl)
+                            doc.build(elems)
+                            st.download_button(
+                                "View PDF",
+                                data=pdf_buf.getvalue(),
+                                file_name=f"{r.slug or 'report'}_{d_from}_{d_to}.pdf",
+                                mime="application/pdf",
+                                use_container_width=True,
+                                key=f"cr_pdf_{r.id}",
+                            )
+                        continue
+                    # Single-source mode: build row-wise payload
+                    objs = []
+                    with get_session() as s2:
+                        if src_key == "fso_material_balance":
+                            from models import FSOOperation
+                            vessels = [row[0] for row in s2.query(FSOOperation.fso_vessel).filter(FSOOperation.location_id == loc_id_for_src).distinct().all()]
+                            sel_vessel = st.selectbox("FSO Vessel", options=vessels or ["(none)"] , key=f"cr_vessel_{r.id}")
+                            if vessels and sel_vessel:
+                                q = s2.query(FSOOperation).filter(FSOOperation.location_id == loc_id_for_src, FSOOperation.fso_vessel == sel_vessel)
+                                q = q.filter(FSOOperation.date >= d_from, FSOOperation.date <= d_to)
+                                items = q.order_by(FSOOperation.date.asc(), FSOOperation.time.asc()).all()
+                                mb_rows = []
+                                cur = d_from
+                                to = d_to
+                                from datetime import time as dt_time
+                                while cur <= to:
+                                    ps = datetime.combine(cur, dt_time(6,1))
+                                    pe = datetime.combine(cur + timedelta(days=1), dt_time(6,0))
+                                    period = [e for e in items if ps <= datetime.combine(e.date, e.time if isinstance(e.time, dt_time) else convert_to_time_object(e.time)) <= pe]
+                                    if period:
+                                        first = period[0]; last = period[-1]
+                                        opening_stock = float(getattr(first, 'opening_stock', 0.0) or 0.0)
+                                        opening_water = float(getattr(first, 'opening_water', 0.0) or 0.0)
+                                        receipts = sum(float(getattr(e, 'net_receipt_dispatch', 0.0) or 0.0) for e in period if getattr(e, 'operation', '') == 'Receipt' and float(getattr(e, 'net_receipt_dispatch', 0.0) or 0.0) > 0)
+                                        exports = sum(abs(float(getattr(e, 'net_receipt_dispatch', 0.0) or 0.0)) for e in period if getattr(e, 'operation', '') == 'Export' and float(getattr(e, 'net_receipt_dispatch', 0.0) or 0.0) < 0)
+                                        closing_stock = float(getattr(last, 'closing_stock', 0.0) or 0.0)
+                                        closing_water = float(getattr(last, 'closing_water', 0.0) or 0.0)
+                                        loss_gain = closing_stock - (opening_stock + receipts - exports)
+                                        mb_rows.append({
+                                            "Date": cur.strftime("%Y-%m-%d"),
+                                            "Opening Stock": opening_stock,
+                                            "Opening Water": opening_water,
+                                            "Receipts": receipts,
+                                            "Exports": exports,
+                                            "Closing Stock": closing_stock,
+                                            "Closing Water": closing_water,
+                                            "Loss/Gain": loss_gain,
+                                        })
+                                    cur = cur + timedelta(days=1)
+                                objs = mb_rows
+                        else:
+                            rows, resolved_key = _load_rows_for_any_source(src, s2, loc_id_for_src, d_from, d_to)
+                            meta = _get_source_meta(resolved_key) if resolved_key else None
+                            if meta:
+                                filtered = []
+                                for obj in rows:
+                                    d_val = _pluck_value(obj, meta["date_field"])
+                                    base_date = None
+                                    t_val = None
+                                    if isinstance(d_val, datetime):
+                                        base_date = d_val.date()
+                                        t_val = d_val.time()
+                                    else:
+                                        base_date = d_val
+                                        t_val = _pluck_value(obj, meta.get("time_field"))
+                                    report_date = _derive_report_date(base_date, t_val)
+                                    if report_date is None or report_date < d_from or report_date > d_to:
+                                        continue
+                                    filtered.append(obj)
+                                objs = filtered
+                            else:
+                                objs = rows
+                    payload = []
+                    for obj in objs:
+                        row = {}
+                        for c in columns:
+                            label = str(c.get("label") or "")
+                            field = str(c.get("field") or "")
+                            if (src_key == "otr_records" or src == "OTRRecord") and field in ("Net Rece/Disp (bbls)", "Net Water Rece/Disp (bbls)"):
+                                try:
+                                    op = getattr(obj, "operation")
+                                    t = str(op or "").lower()
+                                    sign = 1.0 if ("rece" in t) else (-1.0 if ("disp" in t or "export" in t) else 0.0)
+                                    base = getattr(obj, "nsv_bbl") if field == "Net Rece/Disp (bbls)" else getattr(obj, "free_water_bbl")
+                                    val = sign * float(base or 0.0)
+                                except Exception:
+                                    val = None
+                            else:
+                                try:
+                                    val = getattr(obj, field)
+                                except Exception:
+                                    try:
+                                        val = obj.get(field) if isinstance(obj, dict) else None
+                                    except Exception:
+                                        val = None
+                            if isinstance(val, (datetime, date)):
+                                try:
+                                    val = val.strftime("%Y-%m-%d")
+                                except Exception:
+                                    val = str(val)
+                            row[label or field] = val
+                        payload.append(row)
+                    df = pd.DataFrame(payload)
+                    st.dataframe(df, use_container_width=True, hide_index=True)
+                    col_dl, col_pdf = st.columns(2)
+                    with col_dl:
+                        xbio = BytesIO()
+                        with pd.ExcelWriter(xbio, engine="xlsxwriter") as writer:
+                            df.to_excel(writer, sheet_name=(r.slug or "Report")[:31], index=False)
+                        st.download_button(
+                            "Download",
+                            data=xbio.getvalue(),
+                            file_name=f"{r.slug or 'report'}_{d_from}_{d_to}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                            key=f"cr_xlsx_{r.id}",
+                        )
+                    with col_pdf:
+                        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+                        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+                        from reportlab.lib.enums import TA_CENTER
+                        from reportlab.lib.pagesizes import A4
+                        from reportlab.lib import colors
+                        pdf_buf = BytesIO()
+                        doc = SimpleDocTemplate(pdf_buf, pagesize=A4)
+                        styles = getSampleStyleSheet()
+                        title_style = ParagraphStyle('CRT', parent=styles['Heading1'], alignment=TA_CENTER)
+                        elems = [Paragraph(r.name, title_style), Paragraph(f"{d_from} to {d_to}", styles['Normal']), Spacer(1, 8)]
+                        tbl = Table([list(df.columns)] + df.astype(str).values.tolist(), repeatRows=1)
+                        tbl.setStyle(TableStyle([
+                            ('BACKGROUND',(0,0),(-1,0),colors.lightgrey),
+                            ('GRID',(0,0),(-1,-1),0.25,colors.grey),
+                            ('ALIGN',(0,0),(-1,-1),'CENTER')
+                        ]))
+                        elems.append(tbl)
+                        doc.build(elems)
+                        st.download_button(
+                            "View PDF",
+                            data=pdf_buf.getvalue(),
+                            file_name=f"{r.slug or 'report'}_{d_from}_{d_to}.pdf",
+                            mime="application/pdf",
+                            use_container_width=True,
+                            key=f"cr_pdf_{r.id}",
+                        )
+    except Exception:
+        pass
 
     # Special handling: if this location is OML-157, show OFS reports and skip other tabs
     try:
@@ -5673,11 +6467,26 @@ if page == "Home":
             box-shadow: 0 2px 8px rgba(0,0,0,0.1);
             border-left: 4px solid #667eea;
             transition: transform 0.2s;
+            margin-bottom: 0.75rem;
         }
         .stat-card:hover {
             transform: translateY(-5px);
             box-shadow: 0 4px 12px rgba(0,0,0,0.15);
         }
+        .stat-card.stat-card--compact { padding: 0.75rem; border-left-width: 3px; }
+        .stat-card.stat-card--compact .stat-value { font-size: 1.2rem; }
+        .stat-card.stat-card--compact .stat-label { font-size: 0.75rem; }
+        .psc-card {
+            min-height: 90px;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+        }
+        .stat-label--nowrap { white-space: nowrap; }
+        .stat-label--wrap { white-space: normal; word-break: break-word; }
+        .mb-note { font-size: 0.7rem; color: #888; }
+        .stat-card.stat-card--mini { padding: 0.6rem; border-left-width: 3px; }
+        .mb-note.mb-note--avg { font-size: 0.85rem; font-weight: 700; }
         .stat-value {
             font-size: 1.6rem;             
             font-weight: bold;
@@ -5690,6 +6499,21 @@ if page == "Home":
             font-weight: bold;             
             text-transform: uppercase;
             letter-spacing: 1px;
+        }
+        .stat-card--brown { border-left-color: #8b5a2b; }
+        .stat-card--brown .stat-value,
+        .stat-card--brown .stat-label { color: #8b5a2b; }
+        .stat-card--orange { border-left-color: #d97706; }
+        .stat-card--orange .stat-value,
+        .stat-card--orange .stat-label { color: #d97706; }
+        .stat-card--jv { border-left-color: #064e3b; }
+        .stat-card--jv .stat-value,
+        .stat-card--jv .stat-label { color: #064e3b; }
+        .total-card { min-height: 230px; }
+        .total-title {
+            font-size: 1.2rem;
+            font-weight: 700;
+            letter-spacing: 2px;
         }
 
         .tank-card {
@@ -5849,10 +6673,638 @@ if page == "Home":
     # ============ HEADER ============
     st.markdown(f"""
         <div class="main-header">
-            <h1>🏭 {loc.name} Dashboard</h1>
+            <h1>CRUDE OPERATIONS DASHBOARD</h1>
+            <p>MANAGEMENT INFORMATION SYSTEM</p>
             <p>Welcome back, <strong>{user['username']}</strong> | {datetime.now().strftime('%A, %B %d, %Y • %I:%M %p')}</p>
         </div>
     """, unsafe_allow_html=True)
+
+    loc_tokens = {str(getattr(loc, 'name', '') or '').upper().replace(' ', '').replace('-', ''), str(getattr(loc, 'code', '') or '').upper().replace(' ', '').replace('-', '')}
+    is_lagos_location = bool(loc_tokens & {"LAGOS", "LAGOSHO", "HO"})
+    if is_lagos_location:
+        from models import Location, OFSProductionEvacuationRecord
+        from material_balance_calculator import MaterialBalanceCalculator as MBC
+        st.subheader("Summary Statistics")
+        dp_date = st.date_input("Date", value=date.today(), key=f"lagos_dp_date_{active_location_id}")
+
+        def _psc_label_html(text: str) -> str:
+            tokens = [t for t in str(text).split() if t]
+            wrap_cls = "stat-label--nowrap" if len(tokens) <= 1 else "stat-label--wrap"
+            return f'<div class="stat-label {wrap_cls}">{html.escape(text)}</div>'
+        def _psc_card_class(text: str) -> str:
+            canon = str(text or "").strip().upper()
+            if canon in {"AGGU", "NDONI RECEIPT", "NDONI EVACUATION"}:
+                return "stat-card--brown"
+            if canon in {"OGUALI", "UKPICHI"}:
+                return "stat-card--orange"
+            return ""
+        def _mb_sum_range(loc_entry: dict | None, start_date, end_date, candidates: list[str]) -> float:
+            if not loc_entry:
+                return 0.0
+            try:
+                rows = MBC.calculate_material_balance(
+                    None,
+                    (loc_entry["code"] or "").upper(),
+                    start_date,
+                    end_date,
+                    location_id=loc_entry["id"],
+                    debug=False,
+                ) or []
+                df = pd.DataFrame(rows)
+                if df.empty:
+                    return 0.0
+                lower_map = {str(col).strip().lower(): col for col in df.columns}
+                target_col = None
+                for cand in candidates:
+                    if cand in df.columns:
+                        target_col = cand
+                        break
+                    cand_lower = str(cand).strip().lower()
+                    if cand_lower in lower_map:
+                        target_col = lower_map[cand_lower]
+                        break
+                if not target_col:
+                    return 0.0
+                return float(pd.to_numeric(df[target_col], errors="coerce").fillna(0.0).sum())
+            except Exception:
+                return 0.0
+        def _fso_receipt_sum(loc_entry: dict | None, start_date, end_date, vessel_name: str) -> float:
+            if not loc_entry:
+                return 0.0
+            total = 0.0
+            try:
+                from models import FSOOperation
+                with get_session() as s_fso:
+                    rows = (
+                        s_fso.query(FSOOperation)
+                        .filter(
+                            FSOOperation.location_id == loc_entry["id"],
+                            FSOOperation.fso_vessel == vessel_name,
+                            FSOOperation.date >= start_date,
+                            FSOOperation.date <= end_date,
+                        )
+                        .all()
+                    )
+                for r in rows:
+                    op_text = str(getattr(r, "operation", "") or "").strip().lower()
+                    if op_text.startswith("receipt"):
+                        total += float(getattr(r, "net_receipt_dispatch", 0.0) or 0.0)
+            except Exception:
+                pass
+            return total
+        with get_session() as s:
+            locations = s.query(Location).order_by(Location.name).all()
+            def _canon_token(v):
+                return str(v or '').upper().replace(' ', '').replace('-', '')
+            def _resolve(token_set):
+                targets = {_canon_token(t) for t in token_set}
+                for L in locations:
+                    if {_canon_token(L.code), _canon_token(L.name)} & targets:
+                        return {"id": L.id, "code": L.code or "", "name": L.name or ""}
+                return None
+            loc_aggu    = _resolve({"AGGU"})
+            loc_asemoku = _resolve({"JETTY", "ASEMOKU", "ASEMOKUJETTY"})
+            loc_bfs     = _resolve({"BFS", "BENEKU"})
+            loc_oguali  = _resolve({"OGUALI", "OML157", "OGUALIOML157"})
+            loc_utapate = _resolve({"UTAPATE", "OML13", "OML-13"})
+            loc_ogini   = _resolve({"OGINI", "UMUOGINI", "OML26", "OML-26"})
+            # Aggu (receipt) via MB
+            aggu_val = 0.0
+            try:
+                if loc_aggu:
+                    rows = MBC.calculate_material_balance(None, (loc_aggu["code"] or "").upper(), dp_date, dp_date, location_id=loc_aggu["id"], debug=False) or []
+                    df = pd.DataFrame(rows)
+                    col = "Receipt" if "Receipt" in df.columns else ("Receipts" if "Receipts" in df.columns else None)
+                    if col and not df.empty:
+                        aggu_val = float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
+            except Exception:
+                pass
+            # ANZ via MB
+            anz_val = 0.0
+            try:
+                if loc_asemoku:
+                    rows = MBC.calculate_material_balance(None, (loc_asemoku["code"] or "").upper(), dp_date, dp_date, location_id=loc_asemoku["id"], debug=False) or []
+                    df = pd.DataFrame(rows)
+                    col = "ANZ Receipt" if "ANZ Receipt" in df.columns else None
+                    if col and not df.empty:
+                        anz_val = float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
+            except Exception:
+                pass
+            # GPP & OKW via GPPProductionRecord loader
+            gpp_val = 0.0
+            okw_val = 0.0
+            try:
+                if loc_bfs:
+                    recs = load_gpp_production_records(loc_bfs["id"], limit=2000)
+                    df = pd.DataFrame(recs)
+                    df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.date
+                    df = df[df["Date"] == dp_date]
+                    if not df.empty:
+                        gpp_val = float(pd.to_numeric(df["Total GPP Production"], errors="coerce").fillna(0.0).sum())
+                        okw_val = float(pd.to_numeric(df["OKW Production"], errors="coerce").fillna(0.0).sum())
+            except Exception:
+                pass
+            # Oguali & Ukpichi via OFSProductionEvacuationRecord
+            oguali_val = 0.0
+            ukpichi_val = 0.0
+            try:
+                if loc_oguali:
+                    rows = (
+                        s.query(OFSProductionEvacuationRecord)
+                        .filter(OFSProductionEvacuationRecord.location_id == loc_oguali["id"], OFSProductionEvacuationRecord.date == dp_date)
+                        .all()
+                    )
+                    oguali_val = float(sum([float(getattr(r, 'oguali_production', 0.0) or 0.0) for r in rows]))
+                    ukpichi_val = float(sum([float(getattr(r, 'ukpichi_production', 0.0) or 0.0) + float(getattr(r, 'other_locations', 0.0) or 0.0) for r in rows]))
+            except Exception:
+                pass
+        labels = [
+            ("Aggu", aggu_val),
+            ("Anieze & Enyie", anz_val),
+            ("GPP", gpp_val),
+            ("Oguali", oguali_val),
+            ("Okwuibome", okw_val),
+            ("Ukpichi", ukpichi_val),
+        ]
+        total_psc = float(sum([float(v or 0.0) for _, v in labels]))
+        st.markdown("### DAILY PRODUCTION & EVACUATION")
+        st.markdown("#### PSC Block")
+        # Arrange 6 cards in single row, and adjacent tall TOTAL card
+        grid_left, total_right = st.columns([0.8, 0.2])
+        dp_items = [
+            ("Anieze & Enyie", anz_val),
+            ("Okwuibome", okw_val),
+            ("GPP", gpp_val),
+            ("Aggu", aggu_val),
+            ("Oguali", oguali_val),
+            ("Ukpichi", ukpichi_val),
+        ]
+        dp_cols_all = grid_left.columns(6)
+        for i, (lbl, val) in enumerate(dp_items):
+            try:
+                vtxt = f"{float(val or 0.0):,.0f} bbls"
+            except Exception:
+                vtxt = "-"
+            label_html = _psc_label_html(lbl)
+            extra_cls = _psc_card_class(lbl)
+            html_card = f"""
+            <div class=\"stat-card stat-card--compact psc-card {extra_cls}\">
+                {label_html}
+                <div class=\"stat-value\">{html.escape(vtxt)}</div>
+                <div class=\"mb-note\">{pd.to_datetime(dp_date).strftime('%d-%b-%Y')}</div>
+            </div>
+            """
+            dp_cols_all[i].markdown(html_card, unsafe_allow_html=True)
+        # Pre-compute Ndoni/Jetty/Tanvi for daily cards before rendering
+        with get_session() as s2:
+            locations = s2.query(Location).order_by(Location.name).all()
+            def _canon_token(v):
+                return str(v or '').upper().replace(' ', '').replace('-', '')
+            def _resolve(token_set):
+                targets = {_canon_token(t) for t in token_set}
+                for L in locations:
+                    if {_canon_token(L.code), _canon_token(L.name)} & targets:
+                        return {"id": L.id, "code": L.code or "", "name": L.name or ""}
+                return None
+            loc_ndoni  = _resolve({"NDONI"})
+            loc_jetty  = _resolve({"JETTY", "ASEMOKU", "ASEMOKUJETTY"})
+            loc_agge   = _resolve({"AGGE"})
+            ndoni_receipt = 0.0
+            try:
+                if loc_ndoni:
+                    rows = MBC.calculate_material_balance(None, (loc_ndoni["code"] or "").upper(), dp_date, dp_date, location_id=loc_ndoni["id"], debug=False) or []
+                    df = pd.DataFrame(rows)
+                    cands = ["Receipt from Agu", "Receipt from OFS", "Other Receipts"]
+                    for c in cands:
+                        if c in df.columns:
+                            ndoni_receipt += float(pd.to_numeric(df[c], errors="coerce").fillna(0.0).sum())
+                        else:
+                            lower_map = {str(col).strip().lower(): col for col in df.columns}
+                            key = c.strip().lower()
+                            if key in lower_map:
+                                col = lower_map[key]
+                                ndoni_receipt += float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
+            except Exception:
+                pass
+            ndoni_evac = 0.0
+            try:
+                if loc_ndoni:
+                    rows = MBC.calculate_material_balance(None, (loc_ndoni["code"] or "").upper(), dp_date, dp_date, location_id=loc_ndoni["id"], debug=False) or []
+                    df = pd.DataFrame(rows)
+                    cand = "Dispatch to barge"
+                    col = cand if cand in df.columns else None
+                    if not col:
+                        lower_map = {str(col2).strip().lower(): col2 for col2 in df.columns}
+                        if cand.lower() in lower_map:
+                            col = lower_map[cand.lower()]
+                    if col and not df.empty:
+                        ndoni_evac = float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
+            except Exception:
+                pass
+            jetty_evac = 0.0
+            try:
+                if loc_jetty:
+                    rows = MBC.calculate_material_balance(None, (loc_jetty["code"] or "").upper(), dp_date, dp_date, location_id=loc_jetty["id"], debug=False) or []
+                    df = pd.DataFrame(rows)
+                    cand = "Dispatch to barge"
+                    col = cand if cand in df.columns else None
+                    if not col:
+                        lower_map = {str(col2).strip().lower(): col2 for col2 in df.columns}
+                        if cand.lower() in lower_map:
+                            col = lower_map[cand.lower()]
+                    if col and not df.empty:
+                        jetty_evac = float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
+            except Exception:
+                pass
+            tanvi_receipt = 0.0
+            try:
+                from models import FSOOperation
+                if loc_agge:
+                    rows = (
+                        s2.query(FSOOperation)
+                        .filter(FSOOperation.location_id == loc_agge["id"], FSOOperation.fso_vessel == "MT TULJA TANVI", FSOOperation.date == dp_date)
+                        .all()
+                    )
+                    for r in rows:
+                        op_text = str(getattr(r, "operation", "") or "").strip().lower()
+                        if op_text.startswith("receipt"):
+                            try:
+                                tanvi_receipt += float(getattr(r, "net_receipt_dispatch", 0.0) or 0.0)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+        
+        with get_session() as s2:
+            locations = s2.query(Location).order_by(Location.name).all()
+            def _canon_token(v):
+                return str(v or '').upper().replace(' ', '').replace('-', '')
+            def _resolve(token_set):
+                targets = {_canon_token(t) for t in token_set}
+                for L in locations:
+                    if {_canon_token(L.code), _canon_token(L.name)} & targets:
+                        return {"id": L.id, "code": L.code or "", "name": L.name or ""}
+                return None
+            loc_ndoni  = _resolve({"NDONI"})
+            loc_jetty  = _resolve({"JETTY", "ASEMOKU", "ASEMOKUJETTY"})
+            loc_agge   = _resolve({"AGGE"})
+            ndoni_receipt = 0.0
+            try:
+                if loc_ndoni:
+                    rows = MBC.calculate_material_balance(None, (loc_ndoni["code"] or "").upper(), dp_date, dp_date, location_id=loc_ndoni["id"], debug=False) or []
+                    df = pd.DataFrame(rows)
+                    cands = ["Receipt from Agu", "Receipt from OFS", "Other Receipts"]
+                    for c in cands:
+                        if c in df.columns:
+                            ndoni_receipt += float(pd.to_numeric(df[c], errors="coerce").fillna(0.0).sum())
+                        else:
+                            lower_map = {str(col).strip().lower(): col for col in df.columns}
+                            key = c.strip().lower()
+                            if key in lower_map:
+                                col = lower_map[key]
+                                ndoni_receipt += float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
+            except Exception:
+                pass
+            ndoni_evac = 0.0
+            try:
+                if loc_ndoni:
+                    rows = MBC.calculate_material_balance(None, (loc_ndoni["code"] or "").upper(), dp_date, dp_date, location_id=loc_ndoni["id"], debug=False) or []
+                    df = pd.DataFrame(rows)
+                    cand = "Dispatch to barge"
+                    col = cand if cand in df.columns else None
+                    if not col:
+                        lower_map = {str(col2).strip().lower(): col2 for col2 in df.columns}
+                        if cand.lower() in lower_map:
+                            col = lower_map[cand.lower()]
+                    if col and not df.empty:
+                        ndoni_evac = float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
+            except Exception:
+                pass
+            jetty_evac = 0.0
+            try:
+                if loc_jetty:
+                    rows = MBC.calculate_material_balance(None, (loc_jetty["code"] or "").upper(), dp_date, dp_date, location_id=loc_jetty["id"], debug=False) or []
+                    df = pd.DataFrame(rows)
+                    cand = "Dispatch to barge"
+                    col = cand if cand in df.columns else None
+                    if not col:
+                        lower_map = {str(col2).strip().lower(): col2 for col2 in df.columns}
+                        if cand.lower() in lower_map:
+                            col = lower_map[cand.lower()]
+                    if col and not df.empty:
+                        jetty_evac = float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
+            except Exception:
+                pass
+            tanvi_receipt = 0.0
+            try:
+                from models import FSOOperation
+                if loc_agge:
+                    rows = (
+                        s2.query(FSOOperation)
+                        .filter(FSOOperation.location_id == loc_agge["id"], FSOOperation.fso_vessel == "MT TULJA TANVI", FSOOperation.date == dp_date)
+                        .all()
+                    )
+                    for r in rows:
+                        op_text = str(getattr(r, "operation", "") or "").strip().lower()
+                        if op_text.startswith("receipt"):
+                            try:
+                                tanvi_receipt += float(getattr(r, "net_receipt_dispatch", 0.0) or 0.0)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+        rec_cols = grid_left.columns(4)
+        rec_items = [
+            ("NDONI RECEIPT", ndoni_receipt),
+            ("NDONI EVACUATION", ndoni_evac),
+            ("JETTY EVACUATION", jetty_evac),
+            ("FSO TANVI RECEIPT", tanvi_receipt),
+        ]
+        for i, (lbl, val) in enumerate(rec_items):
+            try:
+                vtxt = f"{float(val or 0.0):,.0f} bbls"
+            except Exception:
+                vtxt = "-"
+            label_html = _psc_label_html(lbl)
+            extra_cls = _psc_card_class(lbl)
+            html_card = f"""
+            <div class=\"stat-card stat-card--compact psc-card {extra_cls}\">
+                {label_html}
+                <div class=\"stat-value\">{html.escape(vtxt)}</div>
+                <div class=\"mb-note\">{pd.to_datetime(dp_date).strftime('%d-%b-%Y')}</div>
+            </div>
+            """
+            rec_cols[i].markdown(html_card, unsafe_allow_html=True)
+        # TOTAL card adjacent, spanning two rows: PSC Production + PSC Evacuation
+        psc_prod = total_psc
+        psc_evac = float((ndoni_evac or 0.0) + (jetty_evac or 0.0))
+        total_html = f"""
+        <div class=\"stat-card stat-card--compact total-card\">
+            <div class=\"total-title\">TOTAL</div>
+            <div>
+                {_psc_label_html("PSC Production")}
+                <div class=\"stat-value\">{psc_prod:,.0f} bbls</div>
+            </div>
+            <div style=\"margin-top:0.75rem\">
+                {_psc_label_html("PSC Evacuation")}
+                <div class=\"stat-value\">{psc_evac:,.0f} bbls</div>
+            </div>
+        </div>
+        """
+        total_right.markdown(total_html, unsafe_allow_html=True)
+        oml13_prod = _mb_sum_range(loc_utapate, dp_date, dp_date, ["Receipt", "Receipts"])
+        oml13_evac = _mb_sum_range(loc_utapate, dp_date, dp_date, ["Dispatch", "Dispatch to barge", "Dispatch to Barge"])
+        oml26_prod = _mb_sum_range(loc_ogini, dp_date, dp_date, ["Receipt", "Receipts"])
+        oml26_evac = _mb_sum_range(loc_ogini, dp_date, dp_date, ["Dispatch", "Dispatch to barge", "Dispatch to Barge"])
+        kalyani_receipt = _fso_receipt_sum(loc_utapate, dp_date, dp_date, "MT TULJA KALYANI")
+        total_jv_volume = float((oml13_prod or 0.0) + (oml26_prod or 0.0) + (kalyani_receipt or 0.0))
+        st.markdown("#### JV Block")
+        jv_cols = st.columns(6)
+        jv_items = [
+            ("OML-13 PRODUCTION", oml13_prod),
+            ("OML-13 EVACUATION", oml13_evac),
+            ("OML-26 PRODUCTION", oml26_prod),
+            ("OML-26 EVACUATION", oml26_evac),
+            ("FSO KALYANI RECEIPT", kalyani_receipt),
+            ("TOTAL JV THROUGHPUT", total_jv_volume),
+        ]
+        jv_note = pd.to_datetime(dp_date).strftime('%d-%b-%Y')
+        for idx, (lbl, val) in enumerate(jv_items):
+            try:
+                vtxt = f"{float(val or 0.0):,.0f} bbls"
+            except Exception:
+                vtxt = "-"
+            label_html = _psc_label_html(lbl)
+            card_html = f"""
+            <div class=\"stat-card stat-card--compact psc-card stat-card--jv\">
+                {label_html}
+                <div class=\"stat-value\">{html.escape(vtxt)}</div>
+                <div class=\"mb-note\">{html.escape(jv_note)}</div>
+            </div>
+            """
+            jv_cols[idx].markdown(card_html, unsafe_allow_html=True)
+        st.markdown("##### MONTHLY DATA")
+        my_cols = st.columns(2)
+        my_from = my_cols[0].date_input("From", value=date.today().replace(day=1), key=f"lagos_my_from_{active_location_id}")
+        my_to = my_cols[1].date_input("To", value=date.today(), key=f"lagos_my_to_{active_location_id}")
+        if my_from > my_to:
+            st.error("From date cannot be after To date.")
+        else:
+            st.markdown("#### PSC Block")
+            my_grid_left, my_total_right = st.columns([0.8, 0.2])
+            with get_session() as s3:
+                locations = s3.query(Location).order_by(Location.name).all()
+                def _canon_token(v):
+                    return str(v or '').upper().replace(' ', '').replace('-', '')
+                def _resolve(token_set):
+                    targets = {_canon_token(t) for t in token_set}
+                    for L in locations:
+                        if {_canon_token(L.code), _canon_token(L.name)} & targets:
+                            return {"id": L.id, "code": L.code or "", "name": L.name or ""}
+                    return None
+                loc_aggu    = _resolve({"AGGU"})
+                loc_asemoku = _resolve({"JETTY", "ASEMOKU", "ASEMOKUJETTY"})
+                loc_bfs     = _resolve({"BFS", "BENEKU"})
+                loc_oguali  = _resolve({"OGUALI", "OML157", "OGUALIOML157"})
+                loc_ndoni   = _resolve({"NDONI"})
+                loc_utapate = _resolve({"UTAPATE", "OML13", "OML-13"})
+                loc_ogini   = _resolve({"OGINI", "UMUOGINI", "OML26", "OML-26"})
+                n_days = (my_to - my_from).days + 1
+                aggu_total = 0.0
+                try:
+                    if loc_aggu:
+                        rows = MBC.calculate_material_balance(None, (loc_aggu["code"] or "").upper(), my_from, my_to, location_id=loc_aggu["id"], debug=False) or []
+                        df = pd.DataFrame(rows)
+                        col = "Receipt" if "Receipt" in df.columns else ("Receipts" if "Receipts" in df.columns else None)
+                        if col and not df.empty:
+                            aggu_total = float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
+                except Exception:
+                    pass
+                anz_total = 0.0
+                try:
+                    if loc_asemoku:
+                        rows = MBC.calculate_material_balance(None, (loc_asemoku["code"] or "").upper(), my_from, my_to, location_id=loc_asemoku["id"], debug=False) or []
+                        df = pd.DataFrame(rows)
+                        col = "ANZ Receipt" if "ANZ Receipt" in df.columns else None
+                        if col and not df.empty:
+                            anz_total = float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
+                except Exception:
+                    pass
+                gpp_total = 0.0
+                okw_total = 0.0
+                try:
+                    if loc_bfs:
+                        recs = load_gpp_production_records(loc_bfs["id"], limit=5000)
+                        df = pd.DataFrame(recs)
+                        df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.date
+                        df = df[(df["Date"] >= my_from) & (df["Date"] <= my_to)]
+                        if not df.empty:
+                            gpp_total = float(pd.to_numeric(df["Total GPP Production"], errors="coerce").fillna(0.0).sum())
+                            okw_total = float(pd.to_numeric(df["OKW Production"], errors="coerce").fillna(0.0).sum())
+                except Exception:
+                    pass
+                oguali_total = 0.0
+                ukpichi_total = 0.0
+                jetty_evac_total = 0.0
+                ndoni_evac_total = 0.0
+                tanvi_total = 0.0
+                try:
+                    if loc_oguali:
+                        rows = (
+                            s3.query(OFSProductionEvacuationRecord)
+                            .filter(
+                                OFSProductionEvacuationRecord.location_id == loc_oguali["id"],
+                                OFSProductionEvacuationRecord.date >= my_from,
+                                OFSProductionEvacuationRecord.date <= my_to,
+                            )
+                            .all()
+                        )
+                        oguali_total = float(sum([float(getattr(r, 'oguali_production', 0.0) or 0.0) for r in rows]))
+                        ukpichi_total = float(sum([float(getattr(r, 'ukpichi_production', 0.0) or 0.0) + float(getattr(r, 'other_locations', 0.0) or 0.0) for r in rows]))
+                    if loc_asemoku:
+                        rows = MBC.calculate_material_balance(None, (loc_asemoku["code"] or "").upper(), my_from, my_to, location_id=loc_asemoku["id"], debug=False) or []
+                        df = pd.DataFrame(rows)
+                        cand = "Dispatch to barge"
+                        col = cand if cand in df.columns else None
+                        if not col:
+                            lower_map = {str(col2).strip().lower(): col2 for col2 in df.columns}
+                            if cand.lower() in lower_map:
+                                col = lower_map[cand.lower()]
+                        if col and not df.empty:
+                            jetty_evac_total = float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
+                    if loc_ndoni:
+                        rows = MBC.calculate_material_balance(None, (loc_ndoni["code"] or "").upper(), my_from, my_to, location_id=loc_ndoni["id"], debug=False) or []
+                        df = pd.DataFrame(rows)
+                        cand = "Dispatch to barge"
+                        col = cand if cand in df.columns else None
+                        if not col:
+                            lower_map = {str(col2).strip().lower(): col2 for col2 in df.columns}
+                            if cand.lower() in lower_map:
+                                col = lower_map[cand.lower()]
+                        if col and not df.empty:
+                            ndoni_evac_total = float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
+                    from models import FSOOperation
+                    loc_agge = _resolve({"AGGE"})
+                    if loc_agge:
+                        rows = (
+                            s3.query(FSOOperation)
+                            .filter(
+                                FSOOperation.location_id == loc_agge["id"],
+                                FSOOperation.fso_vessel == "MT TULJA TANVI",
+                                FSOOperation.date >= my_from,
+                                FSOOperation.date <= my_to,
+                            )
+                            .all()
+                        )
+                        for r in rows:
+                            op_text = str(getattr(r, "operation", "") or "").strip().lower()
+                            if op_text.startswith("receipt"):
+                                try:
+                                    tanvi_total += float(getattr(r, "net_receipt_dispatch", 0.0) or 0.0)
+                                except Exception:
+                                    pass
+                except Exception:
+                    pass
+            jv_oml13_prod = _mb_sum_range(loc_utapate, my_from, my_to, ["Receipt", "Receipts"])
+            jv_oml13_evac = _mb_sum_range(loc_utapate, my_from, my_to, ["Dispatch", "Dispatch to barge", "Dispatch to Barge"])
+            jv_oml26_prod = _mb_sum_range(loc_ogini, my_from, my_to, ["Receipt", "Receipts"])
+            jv_oml26_evac = _mb_sum_range(loc_ogini, my_from, my_to, ["Dispatch", "Dispatch to barge", "Dispatch to Barge"])
+            jv_kalyani_receipt = _fso_receipt_sum(loc_utapate, my_from, my_to, "MT TULJA KALYANI")
+            jv_total_volume = float((jv_oml13_prod or 0.0) + (jv_oml26_prod or 0.0) + (jv_kalyani_receipt or 0.0))
+            psc_total = float(sum([aggu_total, anz_total, gpp_total, oguali_total, okw_total, ukpichi_total]))
+            row2 = [
+                ("JETTY EVACUATION", jetty_evac_total, jetty_evac_total / max(n_days, 1)),
+                ("NDONI EVACUATION", ndoni_evac_total, ndoni_evac_total / max(n_days, 1)),
+                ("FSO TANVI RECEIPT", tanvi_total, tanvi_total / max(n_days, 1)),
+            ]
+            # Arrange monthly 6 cards + adjacent TOTAL
+            row1_labels = [
+                ("Anieze & Enyie", anz_total, anz_total / max(n_days, 1)),
+                ("Okwuibome", okw_total, okw_total / max(n_days, 1)),
+                ("GPP", gpp_total, gpp_total / max(n_days, 1)),
+                ("Aggu", aggu_total, aggu_total / max(n_days, 1)),
+                ("Oguali", oguali_total, oguali_total / max(n_days, 1)),
+                ("Ukpichi", ukpichi_total, ukpichi_total / max(n_days, 1)),
+            ]
+            my_row1_cols = my_grid_left.columns(6)
+            for i, (lbl, total_v, avg_v) in enumerate(row1_labels):
+                try:
+                    vtxt = f"{float(total_v or 0.0):,.0f} bbls"
+                    atxt = f"Avg: {float(avg_v or 0.0):,.0f} bbls/day"
+                except Exception:
+                    vtxt = "-"; atxt = ""
+                label_html = _psc_label_html(lbl)
+                extra_cls = _psc_card_class(lbl)
+                html_card = f"""
+                <div class=\"stat-card stat-card--mini {extra_cls}\">
+                    {label_html}
+                    <div class=\"stat-value\">{html.escape(vtxt)}</div>
+                    <div class=\"mb-note mb-note--avg\">{html.escape(atxt)}</div>
+                </div>
+                """
+                my_row1_cols[i].markdown(html_card, unsafe_allow_html=True)
+            my_row2_cols = my_grid_left.columns(3)
+            for i, (lbl, total_v, avg_v) in enumerate(row2):
+                try:
+                    vtxt = f"{float(total_v or 0.0):,.0f} bbls"
+                    atxt = f"Avg: {float(avg_v or 0.0):,.0f} bbls/day"
+                except Exception:
+                    vtxt = "-"; atxt = ""
+                label_html = _psc_label_html(lbl)
+                extra_cls = _psc_card_class(lbl)
+                html_card = f"""
+                <div class=\"stat-card stat-card--mini {extra_cls}\">
+                    {label_html}
+                    <div class=\"stat-value\">{html.escape(vtxt)}</div>
+                    <div class=\"mb-note mb-note--avg\">{html.escape(atxt)}</div>
+                </div>
+                """
+                my_row2_cols[i].markdown(html_card, unsafe_allow_html=True)
+            # Monthly TOTAL card
+            psc_total = float(sum([aggu_total, anz_total, gpp_total, oguali_total, okw_total, ukpichi_total]))
+            psc_evac_total = float((jetty_evac_total or 0.0) + (ndoni_evac_total or 0.0))
+            total_month_html = f"""
+            <div class=\"stat-card stat-card--mini\" style=\"height: 100%;\">
+                {_psc_label_html("TOTAL")}
+                <div>
+                    {_psc_label_html("PSC Production")}
+                    <div class=\"stat-value\">{psc_total:,.0f} bbls</div>
+                    <div class=\"mb-note mb-note--avg\">Avg: {(psc_total/max(n_days,1)):,.0f} bbls/day</div>
+                </div>
+                <div style=\"margin-top:0.75rem\">
+                    {_psc_label_html("PSC Evacuation")}
+                    <div class=\"stat-value\">{psc_evac_total:,.0f} bbls</div>
+                    <div class=\"mb-note mb-note--avg\">Avg: {(psc_evac_total/max(n_days,1)):,.0f} bbls/day</div>
+                </div>
+            </div>
+            """
+            my_total_right.markdown(total_month_html, unsafe_allow_html=True)
+            st.markdown("#### JV Block")
+            jv_month_cols = st.columns(6)
+            jv_month_items = [
+                ("OML-13 PRODUCTION", jv_oml13_prod),
+                ("OML-13 EVACUATION", jv_oml13_evac),
+                ("OML-26 PRODUCTION", jv_oml26_prod),
+                ("OML-26 EVACUATION", jv_oml26_evac),
+                ("FSO KALYANI RECEIPT", jv_kalyani_receipt),
+                ("TOTAL JV THROUGHPUT", jv_total_volume),
+            ]
+            for i, (lbl, total_v) in enumerate(jv_month_items):
+                try:
+                    vtxt = f"{float(total_v or 0.0):,.0f} bbls"
+                    atxt = f"Avg: {float((total_v or 0.0) / max(n_days, 1)):,.0f} bbls/day"
+                except Exception:
+                    vtxt = "-"; atxt = ""
+                label_html = _psc_label_html(lbl)
+                html_card = f"""
+                <div class=\"stat-card stat-card--mini stat-card--jv\">
+                    {label_html}
+                    <div class=\"stat-value\">{html.escape(vtxt)}</div>
+                    <div class=\"mb-note mb-note--avg\">{html.escape(atxt)}</div>
+                </div>
+                """
+                jv_month_cols[i].markdown(html_card, unsafe_allow_html=True)
+        st.stop()
 
     # ======================= VIEW PDF (visual — exact dashboard look) =======================
     # Put this near the top of the dashboard page (above Summary Statistics).
@@ -21017,13 +22469,14 @@ elif page == "Location Settings":
         
         st.markdown("---")
         
-        tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+        tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
             "🔓 Page Access",
             "🛢️ Tank Transactions",
             "🚢 YADE Transactions",
             "📊 OTR Settings",
             "🎨 UI Customization",
-            "🛥️ Vessel Assignments"
+            "🛥️ Vessel Assignments",
+            "🧩 Report Builder"
         ])
         
         with tab2:
@@ -21589,6 +23042,471 @@ elif page == "Location Settings":
                             _st_safe_rerun()
                         except Exception as ex:
                             st.error(f"Failed to update assignments: {ex}")
+
+        # ========== TAB 7: Report Builder ==========
+        with tab7:
+            import json
+            import pandas as pd
+            from datetime import date, timedelta, datetime
+            from sqlalchemy import or_
+            from models import ReportDefinition
+            from material_balance_calculator import MaterialBalanceCalculator as MBC
+            st.markdown("#### Report Tabs")
+            try:
+                with get_session() as s:
+                    report_rows = (
+                        s.query(ReportDefinition)
+                        .filter(
+                            or_(ReportDefinition.location_id == location_id, ReportDefinition.location_id.is_(None)),
+                            ReportDefinition.is_active == True,
+                        )
+                        .order_by(ReportDefinition.name)
+                        .all()
+                    )
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "Name": r.name,
+                                "Slug": r.slug,
+                                "Scope": "Location" if r.location_id else "Global",
+                            }
+                            for r in report_rows
+                        ]
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            except Exception as ex:
+                st.info("No report tabs found.")
+
+            st.markdown("#### Create Report Tab")
+            # Build location selectors (target + source)
+            try:
+                from models import Location
+                with get_session() as s_loc:
+                    _locs = s_loc.query(Location).order_by(Location.name).all()
+                location_label_to_id = {f"{loc.name} ({loc.code})": loc.id for loc in _locs}
+            except Exception:
+                location_label_to_id = {f"(Current) {location_id}": location_id}
+            if not location_label_to_id:
+                location_label_to_id = {f"(Current) {location_id}": location_id}
+            location_id_to_label = {vid: lbl for lbl, vid in location_label_to_id.items()}
+            location_labels = list(location_label_to_id.keys())
+
+            def _loc_index_for_id(loc_id: Optional[int]) -> int:
+                lbl = location_id_to_label.get(loc_id)
+                if lbl and lbl in location_labels:
+                    return location_labels.index(lbl)
+                return 0
+
+            report_loc_key = st.selectbox(
+                "Report Location",
+                location_labels,
+                index=_loc_index_for_id(location_id),
+                key="rb_report_loc",
+            )
+            report_location_id = location_label_to_id.get(report_loc_key, location_id)
+            source_loc_key = st.selectbox(
+                "Source Location",
+                location_labels,
+                index=_loc_index_for_id(report_location_id),
+                key="rb_source_loc",
+            )
+            src_location_id = location_label_to_id.get(source_loc_key, report_location_id)
+
+            with st.form("report_builder_create"):
+                r_name = st.text_input("Name", key="rb_name")
+                r_slug = st.text_input("Slug", key="rb_slug")
+                r_scope = st.selectbox("Scope", ["Location", "Global"], index=0, key="rb_scope")
+                source_options = _available_primary_source_keys()
+                mode_opt = st.radio("Mode", ["Single Source", "Date-Merge"], index=0, key="rb_mode")
+                primary_source = None
+                source_fields: list[str] = []
+                if mode_opt == "Single Source":
+                    primary_source = st.selectbox(
+                        "Primary Source",
+                        source_options,
+                        index=0,
+                        key="rb_source",
+                        format_func=_format_source_option,
+                    )
+                    source_fields = _discover_source_fields(primary_source, src_location_id)
+
+                if mode_opt == "Single Source":
+                    editor_df = pd.DataFrame([
+                        {"Column Label": "Date", "Source Field": (source_fields[0] if source_fields else "")},
+                    ])
+                    edited = st.data_editor(
+                        editor_df,
+                        num_rows="dynamic",
+                        use_container_width=True,
+                        key=f"rb_columns_{primary_source}_{src_location_id}",
+                        column_config={
+                            "Source Field": st.column_config.SelectboxColumn(options=source_fields),
+                        },
+                    )
+                else:
+                    location_options = location_labels or [""]
+                    location_name_to_id = location_label_to_id
+                    map_editor = st.data_editor(
+                        pd.DataFrame([
+                            {
+                                "Column Label": "Agge Receipt",
+                                "Source": (source_options[0] if source_options else ""),
+                                "Source Location": location_options[0] if location_options else "",
+                                "Source Field": "qty_bbls",
+                                "Date Field": "date",
+                                "Aggregate": "sum",
+                                "Operation Filter": "Receipt",
+                            },
+                            {
+                                "Column Label": "Asemoku Dispatch",
+                                "Source": (source_options[0] if source_options else ""),
+                                "Source Location": location_options[0] if location_options else "",
+                                "Source Field": "qty_bbls",
+                                "Date Field": "date",
+                                "Aggregate": "sum",
+                                "Operation Filter": "Dispatch",
+                            },
+                        ]),
+                        num_rows="dynamic",
+                        use_container_width=True,
+                        key="rb_mappings_editor",
+                        column_config={
+                            "Source": st.column_config.SelectboxColumn(options=source_options, format_func=_format_source_option),
+                            "Source Location": st.column_config.SelectboxColumn(options=location_options),
+                            "Aggregate": st.column_config.SelectboxColumn(options=["sum", "last", "first"]),
+                        },
+                    )
+                    calc_editor = st.data_editor(
+                        pd.DataFrame([
+                            {"Result Label": "", "Expression": ""},
+                        ]),
+                        num_rows="dynamic",
+                        use_container_width=True,
+                        key="rb_calc_editor",
+                    )
+                    st.caption("Use expressions like Column 3 - Column 2 or wrap names in [brackets] to create calculated columns.")
+                save_btn = st.form_submit_button("💾 Save Report Tab", type="primary")
+                if save_btn:
+                    if mode_opt == "Single Source":
+                        cols = []
+                        for _, row in edited.iterrows():
+                            label = str(row.get("Column Label") or "").strip()
+                            field = str(row.get("Source Field") or "").strip()
+                            if label and field:
+                                cols.append({"label": label, "field": field})
+                        resolved_primary = _resolve_source_key(primary_source) or primary_source
+                        cfg = {"mode": "single_source", "primary_source": resolved_primary, "columns": cols}
+                    else:
+                        mappings = []
+                        for _, row in map_editor.iterrows():
+                            label = str(row.get("Column Label") or "").strip()
+                            source_raw = str(row.get("Source") or "").strip()
+                            source = _resolve_source_key(source_raw) or source_raw
+                            loc_name = str(row.get("Source Location") or "").strip()
+                            field = str(row.get("Source Field") or "").strip()
+                            date_field = str(row.get("Date Field") or "date").strip()
+                            agg = str(row.get("Aggregate") or "sum").strip()
+                            op_filter = str(row.get("Operation Filter") or "").strip()
+                            if label and source and field and date_field:
+                                mappings.append({
+                                    "label": label,
+                                    "source": source,
+                                    "location_id": location_name_to_id.get(loc_name),
+                                    "field": field,
+                                    "date_field": date_field,
+                                    "aggregate": agg,
+                                    "operation_filter": op_filter,
+                                })
+                        calcs = []
+                        for _, row in calc_editor.iterrows():
+                            lbl = str(row.get("Result Label") or "").strip()
+                            expr = str(row.get("Expression") or "").strip()
+                            if lbl and expr:
+                                calcs.append({"label": lbl, "expression": expr})
+                        cfg = {"mode": "date_merge", "mappings": mappings, "calculations": calcs}
+                    try:
+                        with get_session() as s:
+                            scope_loc_id = report_location_id if r_scope == "Location" else None
+                            rd = ReportDefinition(
+                                location_id=scope_loc_id,
+                                name=r_name.strip(),
+                                slug=r_slug.strip(),
+                                config_json=json.dumps(cfg | ({"source_location_id": src_location_id} if (mode_opt == "Single Source") else {})),
+                                is_active=True,
+                                created_by=(st.session_state.get("auth_user") or {}).get("username"),
+                            )
+                            s.add(rd)
+                            s.commit()
+                        st.success("✅ Report tab saved")
+                        import time as _t
+                        _t.sleep(1)
+                        _st_safe_rerun()
+                    except Exception as _ex:
+                        st.error(f"Failed to save: {_ex}")
+                    try:
+                        with get_session() as s:
+                            scope_loc_id = report_location_id if r_scope == "Location" else None
+                            rd = ReportDefinition(
+                                location_id=scope_loc_id,
+                                name=r_name.strip(),
+                                slug=r_slug.strip(),
+                                config_json=json.dumps(cfg),
+                                is_active=True,
+                                created_by=(st.session_state.get("auth_user") or {}).get("username"),
+                            )
+                            s.add(rd)
+                            s.commit()
+                        st.success("✅ Report tab saved")
+                        import time as _t
+                        _t.sleep(1)
+                        _st_safe_rerun()
+                    except Exception as _ex:
+                        st.error(f"Failed to save: {_ex}")
+
+            st.markdown("#### Manage Existing Tabs")
+            try:
+                with get_session() as s:
+                    m_rows = (
+                        s.query(ReportDefinition)
+                        .filter(or_(ReportDefinition.location_id == location_id, ReportDefinition.location_id.is_(None)))
+                        .order_by(ReportDefinition.name)
+                        .all()
+                    )
+                if m_rows:
+                    m_labels = [f"{r.name} ({'Location' if r.location_id else 'Global'})" for r in m_rows]
+                    m_sel = st.selectbox("Select", options=m_labels, index=0, key="rb_manage_select")
+                    m_idx = m_labels.index(m_sel)
+                    rd = m_rows[m_idx]
+                    try:
+                        m_cfg = json.loads(rd.config_json or "{}")
+                    except Exception:
+                        m_cfg = {}
+                    m_name = st.text_input("Name", value=rd.name or "", key=f"rb_m_name_{rd.id}")
+                    m_slug = st.text_input("Slug", value=rd.slug or "", key=f"rb_m_slug_{rd.id}")
+                    m_scope = st.selectbox("Scope", ["Location", "Global"], index=(0 if rd.location_id else 1), key=f"rb_m_scope_{rd.id}")
+                    m_active = st.checkbox("Active", value=bool(rd.is_active), key=f"rb_m_active_{rd.id}")
+                    m_mode = st.radio("Mode", ["Single Source", "Date-Merge"], index=(0 if (m_cfg.get("mode") == "single_source" or not m_cfg.get("mode")) else 1), key=f"rb_m_mode_{rd.id}")
+                    if m_scope == "Location":
+                        default_report_label = location_id_to_label.get(rd.location_id) or location_labels[0]
+                        m_report_loc_key = st.selectbox(
+                            "Report Location",
+                            location_labels,
+                            index=(location_labels.index(default_report_label) if default_report_label in location_labels else 0),
+                            key=f"rb_m_report_loc_{rd.id}",
+                        )
+                        m_report_location_id = location_label_to_id.get(m_report_loc_key)
+                    else:
+                        m_report_location_id = None
+                    base_source_options = _available_primary_source_keys()
+                    selected_source_loc_id = m_cfg.get("source_location_id") or src_location_id
+                    if m_mode == "Single Source":
+                        current_source_raw = m_cfg.get("primary_source")
+                        if not current_source_raw:
+                            current_source_raw = base_source_options[0] if base_source_options else ""
+                        select_options = list(base_source_options)
+                        if current_source_raw and current_source_raw not in select_options:
+                            select_options.append(current_source_raw)
+                        stored_source_loc_id = m_cfg.get("source_location_id") or src_location_id
+                        default_source_label = location_id_to_label.get(stored_source_loc_id) or location_labels[0]
+                        m_source_loc_key = st.selectbox(
+                            "Source Location",
+                            location_labels,
+                            index=(location_labels.index(default_source_label) if default_source_label in location_labels else 0),
+                            key=f"rb_m_source_loc_{rd.id}",
+                        )
+                        m_source_location_id = location_label_to_id.get(m_source_loc_key, stored_source_loc_id)
+                        selected_source_loc_id = m_source_location_id
+                        m_src = st.selectbox(
+                            "Primary Source",
+                            select_options,
+                            index=(select_options.index(current_source_raw) if current_source_raw in select_options else 0),
+                            key=f"rb_m_src_{rd.id}",
+                            format_func=_format_source_option,
+                        )
+                        m_fields = _discover_source_fields(m_src, m_source_location_id)
+                        preset_cols = m_cfg.get("columns") or []
+                        m_df = pd.DataFrame([{ "Column Label": c.get("label"), "Source Field": c.get("field") } for c in preset_cols] or [{"Column Label": "Date", "Source Field": (m_fields[0] if m_fields else "")}])
+                        m_edited = st.data_editor(
+                            m_df,
+                            num_rows="dynamic",
+                            use_container_width=True,
+                            key=f"rb_m_cols_{rd.id}_{_resolve_source_key(m_src) or m_src}_{m_source_location_id}",
+                            column_config={
+                                "Source Field": st.column_config.SelectboxColumn(options=m_fields),
+                            },
+                        )
+                    else:
+                        e_loc_name_to_id = location_label_to_id
+                        preset_maps = m_cfg.get("mappings") or []
+                        map_source_options = list(base_source_options)
+                        for m in preset_maps:
+                            src_val = str(m.get("source") or "").strip()
+                            if src_val and src_val not in map_source_options:
+                                map_source_options.append(src_val)
+                        m_map_df = pd.DataFrame([
+                            {
+                                "Column Label": m.get("label"),
+                                "Source": m.get("source"),
+                                "Source Location": [k for k,v in e_loc_name_to_id.items() if v == m.get("location_id")][0] if m.get("location_id") in e_loc_name_to_id.values() else "",
+                                "Source Field": m.get("field"),
+                                "Date Field": m.get("date_field"),
+                                "Aggregate": m.get("aggregate"),
+                                "Operation Filter": m.get("operation_filter"),
+                            }
+                            for m in preset_maps
+                        ] or [
+                            {
+                                "Column Label": "Column",
+                                "Source": (base_source_options[0] if base_source_options else ""),
+                                "Source Location": [k for k,v in e_loc_name_to_id.items() if v == src_location_id][0] if src_location_id in e_loc_name_to_id.values() else "",
+                                "Source Field": "qty_bbls",
+                                "Date Field": "date",
+                                "Aggregate": "sum",
+                                "Operation Filter": "",
+                            }
+                        ])
+                        m_map_editor = st.data_editor(
+                            m_map_df,
+                            num_rows="dynamic",
+                            use_container_width=True,
+                            key=f"rb_m_maps_{rd.id}",
+                            column_config={
+                                "Source": st.column_config.SelectboxColumn(options=map_source_options, format_func=_format_source_option),
+                                "Aggregate": st.column_config.SelectboxColumn(options=["sum", "last", "first"]),
+                            },
+                        )
+                        m_calc_df = pd.DataFrame([
+                            {"Result Label": c.get("label"), "Expression": c.get("expression")}
+                            for c in (m_cfg.get("calculations") or [])
+                        ])
+                        if m_calc_df.empty:
+                            m_calc_df = pd.DataFrame([{"Result Label": "", "Expression": ""}])
+                        m_calc_editor = st.data_editor(
+                            m_calc_df,
+                            num_rows="dynamic",
+                            use_container_width=True,
+                            key=f"rb_m_calc_{rd.id}",
+                        )
+                        st.caption("For calculations, you can reference columns by label in [brackets] or by saying Column 3 - Column 2.")
+                    b_save, b_delete = st.columns(2)
+                    with b_save:
+                        if st.button("Save Changes", key=f"rb_m_save_{rd.id}"):
+                            try:
+                                with get_session() as s:
+                                    rd.name = m_name.strip()
+                                    rd.slug = m_slug.strip()
+                                    rd.is_active = bool(m_active)
+                                    rd.location_id = (m_report_location_id if m_scope == "Location" else None)
+                                    if m_mode == "Single Source":
+                                        new_cols = []
+                                        for _, row in m_edited.iterrows():
+                                            label = str(row.get("Column Label") or "").strip()
+                                            field = str(row.get("Source Field") or "").strip()
+                                            if label and field:
+                                                new_cols.append({"label": label, "field": field})
+                                        resolved_m_src = _resolve_source_key(m_src) or m_src
+                                        rd.config_json = json.dumps({"mode": "single_source", "primary_source": resolved_m_src, "columns": new_cols, "source_location_id": selected_source_loc_id})
+                                    else:
+                                        new_maps = []
+                                        for _, row in m_map_editor.iterrows():
+                                            label = str(row.get("Column Label") or "").strip()
+                                            source_raw = str(row.get("Source") or "").strip()
+                                            source = _resolve_source_key(source_raw) or source_raw
+                                            loc_name = str(row.get("Source Location") or "").strip()
+                                            field = str(row.get("Source Field") or "").strip()
+                                            date_field = str(row.get("Date Field") or "date").strip()
+                                            agg = str(row.get("Aggregate") or "sum").strip()
+                                            op_filter = str(row.get("Operation Filter") or "").strip()
+                                            if label and source and field and date_field:
+                                                new_maps.append({
+                                                    "label": label,
+                                                    "source": source,
+                                                    "location_id": e_loc_name_to_id.get(loc_name),
+                                                    "field": field,
+                                                    "date_field": date_field,
+                                                    "aggregate": agg,
+                                                    "operation_filter": op_filter,
+                                                })
+                                        new_calcs = []
+                                        for _, row in m_calc_editor.iterrows():
+                                            lbl = str(row.get("Result Label") or "").strip()
+                                            expr = str(row.get("Expression") or "").strip()
+                                            if lbl and expr:
+                                                new_calcs.append({"label": lbl, "expression": expr})
+                                        rd.config_json = json.dumps({"mode": "date_merge", "mappings": new_maps, "calculations": new_calcs})
+                                    s.add(rd)
+                                    s.commit()
+                                st.success("Saved")
+                                import time as _t
+                                _t.sleep(1)
+                                _st_safe_rerun()
+                            except Exception as ex:
+                                st.error(f"Failed: {ex}")
+                    with b_delete:
+                        if st.button("Delete", key=f"rb_m_del_{rd.id}"):
+                            try:
+                                with get_session() as s:
+                                    obj = s.query(ReportDefinition).filter(ReportDefinition.id == rd.id).one_or_none()
+                                    if obj:
+                                        s.delete(obj)
+                                        s.commit()
+                                st.success("Deleted")
+                                import time as _t
+                                _t.sleep(1)
+                                _st_safe_rerun()
+                            except Exception as ex:
+                                st.error(f"Failed: {ex}")
+                else:
+                    st.info("No report tabs found.")
+            except Exception:
+                pass
+
+            st.markdown("#### Source Tables Preview")
+            prev_cols = st.columns(2)
+            prev_from = prev_cols[0].date_input("From date", value=date.today() - timedelta(days=30), key="rb_prev_from")
+            prev_to = prev_cols[1].date_input("To date", value=date.today(), key="rb_prev_to")
+            preview_keys = _available_primary_source_keys()
+            if not preview_keys:
+                st.info('No primary sources configured.')
+            else:
+                preview_labels = [_format_source_label(k) for k in preview_keys]
+                src_tabs = st.tabs(preview_labels)
+                try:
+                    with get_session() as s:
+                        for idx, src_key in enumerate(preview_keys):
+                            with src_tabs[idx]:
+                                meta = _get_source_meta(src_key)
+                                if not meta:
+                                    st.info('No metadata available for this source.')
+                                    continue
+                                if meta.get("type") == "fso_material_balance":
+                                    st.info("Preview not available for FSO Material Balance. Select an FSO vessel in the single-source builder to see this data.")
+                                    continue
+                                rows = _fetch_source_rows(src_key, s, src_location_id, prev_from, prev_to)
+                                if not rows:
+                                    st.info('No records within the selected range.')
+                                    continue
+                                limit = 500
+                                sample_rows = rows[:limit]
+                                if sample_rows and isinstance(sample_rows[0], dict):
+                                    df = pd.DataFrame(sample_rows)
+                                else:
+                                    col_names = _get_model_columns(src_key)
+                                    if not col_names:
+                                        st.info('No column metadata available for this source.')
+                                        continue
+                                    df = pd.DataFrame([{col: getattr(r, col, None) for col in col_names} for r in sample_rows])
+                                if df.empty:
+                                    st.info('No records within the selected range.')
+                                else:
+                                    st.caption(f'Showing up to {min(limit, len(rows))} rows for this source.')
+                                    st.dataframe(df, use_container_width=True, hide_index=True)
+                except Exception as ex:
+                    st.error(f'Failed to load previews: {ex}')
+
 
         st.markdown("---")
 

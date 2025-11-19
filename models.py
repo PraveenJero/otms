@@ -1286,3 +1286,14 @@ if engine is not None:
     Base.metadata.create_all(bind=engine)
     # Avoid non-ASCII to prevent Windows console encoding issues
     print("All database tables created successfully!")
+class ReportDefinition(Base):
+    __tablename__ = "report_definitions"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    location_id = Column(Integer, ForeignKey("locations.id"), nullable=True)
+    name = Column(String(100), nullable=False)
+    slug = Column(String(100), unique=True, nullable=False)
+    config_json = Column(Text, nullable=False)
+    is_active = Column(Boolean, default=True)
+    created_by = Column(String(50))
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, onupdate=datetime.utcnow)
